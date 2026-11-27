@@ -376,7 +376,7 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("【此刻的状态】", block)
         self.assertIn("【你能做和不能做的】", block)
         self.assertIn("【隐私边界】", block)
-        self.assertIn("【怎么说】", block)
+        self.assertIn("【像真人一样说话】", block)
         self.assertLessEqual(len(block), self.service.settings["max_context_chars"])
 
     def test_private_memory_not_recalled_into_group(self) -> None:

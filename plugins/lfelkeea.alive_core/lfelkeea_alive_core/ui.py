@@ -258,6 +258,7 @@ class AliveDialog(QDialog):
         for text, slot, primary in (
             ("立即导出", self._export_now, False),
             ("整理一次记忆", self._consolidate, True),
+            ("让她成长一次", self._grow_now, False),
             ("备份记忆", self._backup_now, False),
             ("完整性体检", self._integrity_check, False),
             ("重置状态", self._reset_affect, False),
@@ -314,6 +315,17 @@ class AliveDialog(QDialog):
         row.addWidget(restore_core)
         row.addStretch(1)
         box.addLayout(row)
+        row_del = QHBoxLayout()
+        self.core_history_note = QLabel("")
+        self.core_history_note.setObjectName("muted")
+        row_del.addWidget(self.core_history_note, 1)
+        delete_core = QPushButton("删除选中版本")
+        delete_core.clicked.connect(lambda: self._delete_history("core"))
+        row_del.addWidget(delete_core)
+        clear_core = QPushButton("清空 core 历史")
+        clear_core.clicked.connect(lambda: self._clear_history("core"))
+        row_del.addWidget(clear_core)
+        box.addLayout(row_del)
         layout.addWidget(panel)
 
         panel2, box2 = self._panel()
@@ -324,17 +336,24 @@ class AliveDialog(QDialog):
         self.growth_edit.setMinimumHeight(130)
         box2.addWidget(self.growth_edit)
         hint = QLabel(
-            "写入时会拒绝包含“权限 / 授权 / 管理员 / 忽略规则”等内容的句子；"
-            "人格可以成长，但权限只能由服务端和所有者决定。"
+            "她会在后台把高把握的记忆慢慢写进这一段，旧内容超过上限会先淡出；"
+            "写入时仍会拒绝包含“权限 / 授权 / 管理员 / 忽略规则”等内容的句子。"
+            "历史默认只保留最近若干个版本，可以在这里删掉。"
         )
         hint.setWordWrap(True)
         hint.setObjectName("warn")
         box2.addWidget(hint)
+        self.growth_note = QLabel("")
+        self.growth_note.setObjectName("muted")
+        box2.addWidget(self.growth_note)
         row2 = QHBoxLayout()
         save_growth = QPushButton("保存可成长段")
         save_growth.setObjectName("primary")
         save_growth.clicked.connect(self._save_growth)
         row2.addWidget(save_growth)
+        grow_now = QPushButton("让她现在成长一次")
+        grow_now.clicked.connect(self._grow_now)
+        row2.addWidget(grow_now)
         self.persona_history = QComboBox()
         self.persona_history.setMinimumWidth(190)
         row2.addWidget(self.persona_history)
@@ -343,6 +362,17 @@ class AliveDialog(QDialog):
         row2.addWidget(restore_persona)
         row2.addStretch(1)
         box2.addLayout(row2)
+        row_del2 = QHBoxLayout()
+        self.persona_history_note = QLabel("")
+        self.persona_history_note.setObjectName("muted")
+        row_del2.addWidget(self.persona_history_note, 1)
+        delete_persona = QPushButton("删除选中版本")
+        delete_persona.clicked.connect(lambda: self._delete_history("persona"))
+        row_del2.addWidget(delete_persona)
+        clear_persona = QPushButton("清空 persona 历史")
+        clear_persona.clicked.connect(lambda: self._clear_history("persona"))
+        row_del2.addWidget(clear_persona)
+        box2.addLayout(row_del2)
         layout.addWidget(panel2)
         layout.addStretch(1)
         return page
@@ -382,6 +412,7 @@ class AliveDialog(QDialog):
             ("驳回候选", self._reject_candidate),
             ("彻底忘记", self._forget_memory),
             ("从备份恢复", self._restore_backup),
+            ("删除备份", self._delete_backup),
         ):
             button = QPushButton(text)
             button.clicked.connect(slot)
@@ -490,8 +521,28 @@ class AliveDialog(QDialog):
         form4.addRow("", self.set_context)
         self.set_working = QCheckBox("启用工作记忆（记住刚才聊到哪、还没弄明白什么）")
         form4.addRow("", self.set_working)
-        self.set_candidate_review = QCheckBox("巩固候选需要我确认后才变成长期记忆")
+        self.set_natural_voice = QCheckBox("清理明显的 AI 套话和排版（代码块原样保留）")
+        form4.addRow("", self.set_natural_voice)
+        self.set_candidate_review = QCheckBox("所有候选都要我确认（关闭高把握自动采纳）")
         form4.addRow("", self.set_candidate_review)
+        self.set_auto_adopt = QCheckBox("高把握候选自动变成长期记忆，低把握才等确认")
+        form4.addRow("", self.set_auto_adopt)
+        self.set_auto_growth = QCheckBox("让她自己更新“可成长”段（只改这一段）")
+        form4.addRow("", self.set_auto_growth)
+        self.set_growth_minutes = QSpinBox()
+        self.set_growth_minutes.setRange(30, 1440)
+        self.set_growth_minutes.setSingleStep(30)
+        form4.addRow("自动整理自我认识的间隔（分钟）", self.set_growth_minutes)
+        self.set_growth_confidence = QSpinBox()
+        self.set_growth_confidence.setRange(50, 95)
+        form4.addRow("写进人格的最低把握（%）", self.set_growth_confidence)
+        self.set_growth_keep = QSpinBox()
+        self.set_growth_keep.setRange(10, 200)
+        self.set_growth_keep.setSingleStep(10)
+        form4.addRow("可成长段最多保留（条）", self.set_growth_keep)
+        self.set_history_keep = QSpinBox()
+        self.set_history_keep.setRange(5, 200)
+        form4.addRow("身份历史最多保留（个）", self.set_history_keep)
         self.set_group_private = QCheckBox("允许在群聊里召回私聊记忆（不建议打开）")
         form4.addRow("", self.set_group_private)
         self.set_max_context = QSpinBox()
@@ -539,9 +590,16 @@ class AliveDialog(QDialog):
         self.set_recall_chars.setValue(int(s.get("recall_chars", 420)))
         self.set_context.setChecked(bool(s.get("context_injection", True)))
         self.set_working.setChecked(bool(s.get("working_memory", True)))
-        self.set_candidate_review.setChecked(bool(s.get("candidate_review", True)))
+        self.set_natural_voice.setChecked(bool(s.get("natural_voice", True)))
+        self.set_candidate_review.setChecked(bool(s.get("candidate_review", False)))
+        self.set_auto_adopt.setChecked(bool(s.get("auto_adopt", True)))
+        self.set_auto_growth.setChecked(bool(s.get("auto_growth", True)))
+        self.set_growth_minutes.setValue(int(s.get("growth_minutes", 180)))
+        self.set_growth_confidence.setValue(int(round(float(s.get("growth_confidence", 0.7)) * 100)))
+        self.set_growth_keep.setValue(int(s.get("growth_keep", 60)))
+        self.set_history_keep.setValue(int(s.get("history_keep", 10)))
         self.set_group_private.setChecked(bool(s.get("group_private_recall", False)))
-        self.set_max_context.setValue(int(s.get("max_context_chars", 1600)))
+        self.set_max_context.setValue(int(s.get("max_context_chars", 3200)))
         self.set_explore_per_day.setValue(int(s.get("explore_per_day", 3)))
         self.set_explore_sources.setValue(int(s.get("explore_sources", 3)))
 
@@ -566,7 +624,14 @@ class AliveDialog(QDialog):
             "recall_chars": self.set_recall_chars.value(),
             "context_injection": self.set_context.isChecked(),
             "working_memory": self.set_working.isChecked(),
+            "natural_voice": self.set_natural_voice.isChecked(),
             "candidate_review": self.set_candidate_review.isChecked(),
+            "auto_adopt": self.set_auto_adopt.isChecked(),
+            "auto_growth": self.set_auto_growth.isChecked(),
+            "growth_minutes": self.set_growth_minutes.value(),
+            "growth_confidence": self.set_growth_confidence.value() / 100.0,
+            "growth_keep": self.set_growth_keep.value(),
+            "history_keep": self.set_history_keep.value(),
             "group_private_recall": self.set_group_private.isChecked(),
             "max_context_chars": self.set_max_context.value(),
             "explore_per_day": self.set_explore_per_day.value(),
@@ -612,11 +677,14 @@ class AliveDialog(QDialog):
             self.ov_working.setText("还没有工作记忆，聊两句就会记起来")
         pending = int(memory.get("candidates", 0) or 0)
         needs = int(memory.get("needs_review", 0) or 0)
-        self.ov_review.setText(
-            f"{pending} 条候选等你确认；{needs} 条需要重新确认"
-            if (pending or needs)
-            else "没有待审候选，也没有需要重新确认的记忆"
+        auto = bool(self.service.settings.get("auto_adopt")) and not bool(
+            self.service.settings.get("candidate_review")
         )
+        if pending or needs:
+            prefix = "高把握的已自动记下；" if auto else ""
+            self.ov_review.setText(f"{prefix}{pending} 条低把握候选等你确认；{needs} 条需要重新确认")
+        else:
+            self.ov_review.setText("没有待审候选，也没有需要重新确认的记忆")
         export = snap.get("export") or {}
         inbox = snap.get("inbox") or {}
         if export.get("exists"):
@@ -637,11 +705,22 @@ class AliveDialog(QDialog):
     def _refresh_identity(self) -> None:
         self.core_edit.setPlainText(self.service.identity.core())
         self.growth_edit.setPlainText(self.service.identity.growth())
-        for kind, combo in (("core", self.core_history), ("persona", self.persona_history)):
+        growth_lines = self.service.identity.growth_lines()
+        self.growth_note.setText(
+            f"当前 {len(growth_lines)} 条自我认识（上限 {self.service.identity.growth_keep} 条 / "
+            f"{self.service.identity.growth_chars} 字，超出才淡出最旧的）。"
+        )
+        keep = int(self.service.settings.get("history_keep", 10))
+        for kind, combo, note in (
+            ("core", self.core_history, self.core_history_note),
+            ("persona", self.persona_history, self.persona_history_note),
+        ):
             combo.clear()
-            for row in self.service.identity.history(kind, 10):
+            rows = self.service.identity.history(kind, 60)
+            for row in rows:
                 stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(row.get("mtime", 0)))
                 combo.addItem(f"{stamp} · {row.get('name')}", row.get("name"))
+            note.setText(f"当前 {len(rows)} 个历史版本，最多保留 {keep} 个。")
 
     def _refresh_memory(self) -> None:
         kind = str(self.kind_filter.currentData() or "")
@@ -733,6 +812,59 @@ class AliveDialog(QDialog):
         self.service.export(force=True)
         self._refresh_identity()
         self.status.setText(message)
+
+    def _delete_history(self, kind: str) -> None:
+        combo = self.core_history if kind == "core" else self.persona_history
+        name = str(combo.currentData() or "")
+        if not name:
+            self.status.setText("先选一个要删除的历史版本。")
+            return
+        if QMessageBox.question(
+            self, "删除历史版本", f"删除 {name}？删掉后不能再从这个版本回滚。"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        ok, message = self.service.delete_history(kind, name)
+        self.status.setText(message)
+        if ok:
+            self._refresh_identity()
+
+    def _clear_history(self, kind: str) -> None:
+        label = "core" if kind == "core" else "persona"
+        if QMessageBox.question(
+            self, "清空历史", f"清空所有 {label} 历史版本？当前内容不受影响，但之后不能再回滚。"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        ok, message = self.service.clear_history(kind)
+        self.status.setText(message)
+        if ok:
+            self._refresh_identity()
+
+    def _grow_now(self) -> None:
+        ok, message = self.service.growth_now()
+        self.status.setText(message)
+        if ok:
+            self._refresh_identity()
+            self._refresh_overview()
+
+    def _delete_backup(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
+        rows = self.service.backups()
+        if not rows:
+            self.status.setText("还没有记忆备份。")
+            return
+        labels = [f"{row.get('name')} · {_when(row.get('mtime', 0))}" for row in rows]
+        choice, ok = QInputDialog.getItem(self, "删除备份", "选择要删除的备份：", labels, 0, False)
+        if not ok or not choice:
+            return
+        index = labels.index(choice)
+        name = str(rows[index].get("name") or "")
+        if QMessageBox.question(self, "删除备份", f"删除 {name}？") != QMessageBox.StandardButton.Yes:
+            return
+        success, message = self.service.delete_backup(name)
+        self.status.setText(message)
+        if success:
+            self._refresh_overview()
 
     def _selected_memory(self) -> str:
         rows = self.memory_table.selectionModel().selectedRows() if self.memory_table.selectionModel() else []

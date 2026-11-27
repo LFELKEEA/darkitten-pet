@@ -40,6 +40,10 @@ STATUS_DELETED = "deleted"
 MAX_EPISODES = 4000
 ARCHIVE_KEEP_DAYS = 3
 MAX_CANDIDATES = 300
+MAX_BACKUPS = 10
+MAX_TOMBSTONES = 500
+MAX_AUDIT_LINES = 1500
+AUDIT_TRIM_BYTES = 256 * 1024
 
 
 def _score_entry(
@@ -94,6 +98,7 @@ class MemoryStore:
         self.archive_dir = self.root / "archive"
         self.backup_dir = self.root / "backup"
         self.audit_path = self.root / "memory-audit.jsonl"
+        self.backup_keep = MAX_BACKUPS
         self.data: dict[str, Any] = {
             "version": 2,
             "episodes": [],
@@ -162,6 +167,29 @@ class MemoryStore:
                 handle.write(json.dumps(line, ensure_ascii=False) + "\n")
         except OSError:
             pass
+        self.prune_audit()
+
+    def prune_audit(self, keep: int = MAX_AUDIT_LINES, force: bool = False) -> int:
+        """审计只保留最近一段，避免越用越大。"""
+        try:
+            size = self.audit_path.stat().st_size
+        except OSError:
+            return 0
+        if not force and size < AUDIT_TRIM_BYTES:
+            return 0
+        try:
+            lines = self.audit_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return 0
+        limit = max(50, int(keep))
+        if len(lines) <= limit and not force:
+            return 0
+        kept = lines[-limit:]
+        try:
+            model.atomic_write_text(self.audit_path, "\n".join(kept) + ("\n" if kept else ""))
+        except OSError:
+            return 0
+        return len(lines) - len(kept)
 
     def audit_tail(self, limit: int = 20) -> list[dict[str, Any]]:
         try:
@@ -738,6 +766,7 @@ class MemoryStore:
                 "reason": model.clean_text(reason, 120),
             }
         )
+        del self.data["tombstones"][:-MAX_TOMBSTONES]
         self._revoke_derived(item_id, caveat="上游记忆已经删除，这条需要重新确认。")
         self.audit("memory.delete", {"id": item_id, "reason": reason, "purged": bool(purge)})
         return True
@@ -854,12 +883,7 @@ class MemoryStore:
             target = self.backup_dir / f"memory-{stamp}-{label}-{index}.json"
             index += 1
         model.atomic_write_json(target, self.data)
-        files = sorted(self.backup_dir.glob("memory-*.json"), reverse=True)
-        for old in files[10:]:
-            try:
-                old.unlink()
-            except OSError:
-                pass
+        self.prune_backups(self.backup_keep)
         self.audit("memory.backup", {"name": target.name})
         return target.name
 
@@ -872,6 +896,34 @@ class MemoryStore:
             {"name": path.name, "size": path.stat().st_size, "mtime": path.stat().st_mtime}
             for path in files
         ]
+
+    def prune_backups(self, keep: int | None = None) -> int:
+        limit = max(1, int(keep if keep is not None else self.backup_keep))
+        try:
+            files = sorted(self.backup_dir.glob("memory-*.json"), reverse=True)
+        except OSError:
+            return 0
+        removed = 0
+        for path in files[limit:]:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return removed
+
+    def delete_backup(self, name: str) -> tuple[bool, str]:
+        target = (self.backup_dir / str(name or "")).resolve()
+        if self.backup_dir.resolve() not in target.parents or not target.is_file():
+            return False, "找不到这个备份。"
+        if not target.name.startswith("memory-") or target.suffix != ".json":
+            return False, "备份类型不匹配。"
+        try:
+            target.unlink()
+        except OSError as exc:
+            return False, f"删除失败：{exc}"
+        self.audit("memory.backup_delete", {"name": target.name})
+        return True, f"已删除备份 {target.name}。"
 
     def restore_backup(self, name: str) -> tuple[bool, str]:
         target = (self.backup_dir / str(name or "")).resolve()
