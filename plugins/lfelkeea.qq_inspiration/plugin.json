@@ -1,6 +1,8 @@
 {
   "id": "lfelkeea.qq_inspiration",
   "name": "灵感获取（QQ桥接 / 桌宠对话）",
+  "tagline": "从聊天、记忆和群聊梗里提炼插件点子，一键丢给自开发工坊。",
+  "category": "dev",
   "version": "1.1.2",
   "api_version": 1,
   "entry": "main.py",

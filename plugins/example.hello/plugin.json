@@ -1,6 +1,8 @@
 {
   "id": "example.hello",
   "name": "示例：定时问候",
+  "tagline": "最小示例：定时说一句话，演示 say / every / settings。",
+  "category": "example",
   "version": "1.0.0",
   "api_version": 1,
   "entry": "main.py",

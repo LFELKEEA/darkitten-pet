@@ -1,6 +1,8 @@
 {
   "id": "lfelkeea.alive_core",
   "name": "活人感内核（姐妹人格与记忆）",
+  "tagline": "让桌宠有稳定的身份、长期记忆和作息，而不是每次从头聊天。",
+  "category": "persona",
   "version": "2.1.3",
   "api_version": 1,
   "entry": "main.py",

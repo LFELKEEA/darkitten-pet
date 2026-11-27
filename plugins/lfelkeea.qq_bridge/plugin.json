@@ -1,6 +1,8 @@
 {
   "id": "lfelkeea.qq_bridge",
   "name": "QQ 桥接（SnowLuma）",
+  "tagline": "把 QQ 私聊、群聊和空间接进桌宠，带人格、记忆和语音。",
+  "category": "social",
   "version": "1.8.0",
   "api_version": 1,
   "entry": "main.py",

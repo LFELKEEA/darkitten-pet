@@ -1,6 +1,8 @@
 {
   "id": "lfelkeea.self_dev",
   "name": "自开发工坊（Agent 工具链）",
+  "tagline": "给桌宠一套会积累的编程工具：读代码、跑命令、查资料、做插件。",
+  "category": "dev",
   "version": "1.6.5",
   "api_version": 1,
   "entry": "main.py",

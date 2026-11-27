@@ -1,6 +1,8 @@
 {
   "id": "lfelkeea.deepseek_chan",
   "name": "深度求索娘（大肥鱼皮肤）",
+  "tagline": "把桌宠换成蓝色大肥鱼，带 40 个动作、22 个表情和配套口癖。",
+  "category": "persona",
   "version": "1.0.9",
   "api_version": 1,
   "entry": "main.py",

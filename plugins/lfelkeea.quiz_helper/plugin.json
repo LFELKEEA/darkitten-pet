@@ -1,6 +1,8 @@
 {
   "id": "lfelkeea.quiz_helper",
   "name": "做题助手",
+  "tagline": "截屏识别题目，给出答案和解析，还能自动填进答题框。",
+  "category": "study",
   "version": "1.3.1",
   "api_version": 1,
   "entry": "main.py",

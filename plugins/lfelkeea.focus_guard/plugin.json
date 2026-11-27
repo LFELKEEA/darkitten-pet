@@ -1,6 +1,8 @@
 {
   "id": "lfelkeea.focus_guard",
   "name": "专注时间",
+  "tagline": "50 分钟专注 + 5 分钟休息，到点让桌宠提醒你活动。",
+  "category": "efficiency",
   "version": "1.0.0",
   "api_version": 1,
   "entry": "main.py",
