@@ -260,7 +260,13 @@ class SnowLumaDialog(QDialog):
         self._plugin_dir = Path(__file__).resolve().parents[1]
         self._data_dir = self._plugin_dir.parents[1]
         self._log_dir = self._plugin_dir / "logs"
-        self._settings: dict[str, Any] = dict(getattr(api, "settings", {}) or {})
+        settings_value = getattr(api, "settings", {})
+        if callable(settings_value):
+            try:
+                settings_value = settings_value()
+            except Exception:
+                settings_value = {}
+        self._settings: dict[str, Any] = dict(settings_value or {})
         self._instances: list[discovery.InstanceInfo] = []
         self._online: dict[str, list[dict]] = {}
         self._passwords: dict[str, str] = {}

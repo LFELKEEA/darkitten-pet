@@ -12,7 +12,7 @@
 
 ## 安装
 
-1. 解压 `lfelkeea.snowluma_manager-1.0.0.zip`。
+1. 解压 `lfelkeea.snowluma_manager-1.0.1.zip`。
 2. 解压得到 `lfelkeea.snowluma_manager` 文件夹，整个放进桌宠的插件目录。
    - 右键桌宠 →「插件管理」→「打开插件目录」，或手动放到 `data/plugins/`。
 3. 回到插件管理，点「重新扫描」，勾选「SnowLuma 管理器」启用。
@@ -128,3 +128,5 @@ SnowLuma 上游仓库已停止公开，本插件从社区维护的归档仓库�
 ## 版本
 
 - 1.0.0：首个版本。实例扫描、下载与更新、启停、WebUI、账号读取。
+- 1.0.1：修复打开面板时报 `ModuleNotFoundError`（插件目录不在 `sys.path` 时懒加载失败），
+  并改为按真实宿主的 `api.settings()` 方法读取设置。
