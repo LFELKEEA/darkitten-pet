@@ -2,7 +2,7 @@
   "id": "lfelkeea.snowluma_manager",
   "name": "SnowLuma 管理器",
   "tagline": "下载、启停、更新本机 SnowLuma，打开 WebUI 并查看绑定的 QQ 账号。",
-  "category": "tools",
+  "category": "efficiency",
   "version": "1.0.0",
   "api_version": 1,
   "entry": "main.py",
