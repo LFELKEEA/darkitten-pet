@@ -7,7 +7,7 @@
 - 下载安装包：[pet-v1.4.6](https://github.com/LFELKEEA/darkitten-launcher/releases/tag/pet-v1.4.6)
 - 全部版本：https://github.com/LFELKEEA/darkitten-launcher/releases?q=pet-
 - 插件库：[lfelkeea.github.io/darkitten-launcher/plugins.html](https://lfelkeea.github.io/darkitten-launcher/plugins.html)
-- 插件源码：[`plugins/`](plugins)（9 个内置插件：2 个示例、人格内核、DeepSeek 娘皮肤、专注时间、QQ 桥接、灵感收集、做题助手、自开发工具）
+- 插件源码：[`plugins/`](plugins)（10 个内置插件：2 个示例、人格内核、DeepSeek 娘皮肤、专注时间、QQ 桥接、灵感收集、做题助手、自开发工具、SnowLuma 管理器）
 
 ## 功能
 
