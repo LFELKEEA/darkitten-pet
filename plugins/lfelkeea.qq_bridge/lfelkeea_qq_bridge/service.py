@@ -18,7 +18,13 @@ from . import analysis, tts as tts_engine, vision
 from .alive import AliveLink
 from .commands import Command, help_text, parse_command
 from .onebot import EventServer, OneBotClient, OneBotError, split_conversation
-from .snowluma import SnowLumaManager
+from .snowluma import SnowLumaManager, detect_snowluma_dir, port_open
+from .snowluma_accounts import (
+    configure_account,
+    detect_account,
+    event_url as snowluma_event_url,
+    port_is_free,
+)
 from .sovits import SovitsManager, detect_sovits_dir, ref_voice_files
 from .store import JsonStore
 from .text import (
@@ -26,8 +32,10 @@ from .text import (
     clean_incoming_text,
     image_sources,
     is_addressed,
+    parse_custom_face_tag,
     parse_event,
     parse_face_tags,
+    parse_sticker_tag,
     parse_voice_tag,
     sanitize_reply,
     split_text,
@@ -42,6 +50,7 @@ DEFAULT_PERSONA = "# 人格卡\n\n你是一只桌面小猫，说话简短、自�
 # 这几个设置会被宿主用内存里的旧配置回写覆盖，额外在插件目录留一份。
 LOCAL_SETTINGS_KEYS = (
     "auto_start_snowluma",
+    "auto_config_snowluma",
     "snowluma_dir",
     "vision_enabled",
     "alive_enabled",
@@ -132,6 +141,46 @@ def _as_path_list(value: Any, limit: int = 50) -> list[str]:
     return result
 
 
+def _as_sticker_items(value: Any, legacy_paths: Any = None) -> list[dict[str, Any]]:
+    """表情包条目：路径、是否可用、怎么用的注释。旧版只有路径列表时按全部可用迁移。"""
+    raw = list(value) if isinstance(value, (list, tuple)) else []
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, dict):
+            path = str(item.get("path") or item.get("file") or "").strip().strip('"')
+            note = " ".join(str(item.get("note") or "").split())[:80]
+            enabled = _as_bool(item.get("enabled"), True)
+        else:
+            path = str(item or "").strip().strip('"')
+            note = ""
+            enabled = True
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        result.append({"path": path, "enabled": enabled, "note": note})
+        if len(result) >= 50:
+            break
+    if not result and legacy_paths is not None:
+        for path in _as_path_list(legacy_paths):
+            result.append({"path": path, "enabled": True, "note": ""})
+    return result
+
+
+def _as_item_notes(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, str] = {}
+    for raw_key, raw_note in value.items():
+        key = str(raw_key or "").strip()
+        note = " ".join(str(raw_note or "").split())[:80]
+        if key and note:
+            result[key] = note
+        if len(result) >= 2000:
+            break
+    return result
+
+
 def normalize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
     permission = str(data.get("qzone_permission", "friends") or "friends").strip().lower()
@@ -150,6 +199,10 @@ def normalize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     tts_text_lang = str(data.get("tts_text_lang", "zh") or "zh").strip().lower()
     if tts_text_lang not in tts_langs:
         tts_text_lang = "zh"
+    sticker_items = _as_sticker_items(
+        data.get("sticker_items"), data.get("sticker_paths")
+    )
+    custom_face_ids = _as_ids(data.get("custom_face_ids"), digits_only=False)
     private_ids = _as_ids(data.get("allow_private"))
     group_ids = _as_ids(data.get("allow_groups"))
     allowed_keys = {f"private:{item}" for item in private_ids} | {
@@ -194,13 +247,8 @@ def normalize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         "max_replies_per_minute": _as_int(data.get("max_replies_per_minute"), 6, 1, 60),
         "max_reply_chars": _as_int(data.get("max_reply_chars"), 300, 40, 1000),
         "face_ids": [item for item in _as_ids(data.get("face_ids")) if 0 <= int(item) <= 999][:8],
-        "sticker_paths": [
-            str(item).strip()
-            for item in (data.get("sticker_paths") or [])
-            if str(item or "").strip()
-        ][:50]
-        if isinstance(data.get("sticker_paths"), (list, tuple))
-        else [],
+        "sticker_items": sticker_items,
+        "sticker_paths": [item["path"] for item in sticker_items if item["enabled"]],
         "face_probability": _as_float(data.get("face_probability"), 0.03, 0.0, 1.0),
         "sticker_probability": _as_float(data.get("sticker_probability"), 0.03, 0.0, 1.0),
         "memory_interval_minutes": _as_int(data.get("memory_interval_minutes"), 30, 5, 1440),
@@ -209,6 +257,7 @@ def normalize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         "memory_max_items": _as_int(data.get("memory_max_items"), 80, 10, 500),
         "slang_max_terms": _as_int(data.get("slang_max_terms"), 200, 20, 1000),
         "auto_start_snowluma": _as_bool(data.get("auto_start_snowluma"), True),
+        "auto_config_snowluma": _as_bool(data.get("auto_config_snowluma"), True),
         "snowluma_dir": str(data.get("snowluma_dir", "") or "").strip().strip('"'),
         "vision_enabled": _as_bool(data.get("vision_enabled"), True),
         "tts_engine": tts_engine_name,
@@ -235,9 +284,11 @@ def normalize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         "custom_face_probability": _as_float(
             data.get("custom_face_probability"), 0.05, 0.0, 1.0
         ),
-        "custom_face_ids": _as_ids(
-            data.get("custom_face_ids"), digits_only=False
-        )[:200],
+        "custom_face_ids": custom_face_ids,
+        "custom_face_notes": _as_item_notes(data.get("custom_face_notes")),
+        "custom_face_descs": _as_item_notes(data.get("custom_face_descs")),
+        # 1.9.2 起只认显式勾选载入的 custom_face_ids，旧字段保留但强制为 false。
+        "custom_face_use_all": False,
         "alive_enabled": _as_bool(data.get("alive_enabled"), True),
         "alive_recall": _as_int(data.get("alive_recall"), 5, 0, 10),
         "alive_report": _as_bool(data.get("alive_report"), True),
@@ -280,6 +331,8 @@ class QQBridgeService(QObject):
         self._qzone_checking = False
         self._qzone_queue: list[dict[str, Any]] = []
         self._qzone_left = 0
+        self._last_account_info = ""
+        self._snowluma_restart_hint = False
 
         self.event_received.connect(self._on_event_main)
         self.local_say.connect(self._say_main)
@@ -339,7 +392,15 @@ class QQBridgeService(QObject):
     def start(self) -> None:
         if self.started:
             return
-        self.settings = normalize_settings(self.api.settings)
+        # 宿主可能在插件加载后用内存里的旧配置回写，连接类开关以本地备份为准。
+        self.settings = normalize_settings(
+            {**dict(self.api.settings or {}), **self._load_local_settings()}
+        )
+        if self.settings["auto_config_snowluma"]:
+            try:
+                self._auto_configure_startup()
+            except Exception as exc:
+                self._log(f"SnowLuma 自动配置失败：{exc}")
         self.alive.configure(self.settings)
         self.client = OneBotClient(
             self.settings["snowluma_http"], self.settings["access_token"]
@@ -355,10 +416,10 @@ class QQBridgeService(QObject):
         try:
             port = self.server.start()
             self._log(f"事件接收已启动：http://{self.settings['http_host']}:{port}{self.settings['event_path']}")
-            self.api.say(
-                f"QQ 桥接已启动，监听端口 {port}。在插件管理里点“设置”填写 SnowLuma 和白名单。",
-                5000,
-            )
+            started_text = f"QQ 桥接已启动，监听端口 {port}。在插件管理里点“设置”填写 SnowLuma 和白名单。"
+            if self._snowluma_restart_hint:
+                started_text += " SnowLuma 的配置有更新，重启它之后事件上报才会生效。"
+            self.api.say(started_text, 5000)
         except Exception as exc:
             self._log(f"事件端口启动失败：{exc}")
             self.server = None
@@ -440,9 +501,192 @@ class QQBridgeService(QObject):
 
         def work() -> None:
             message = self.snowluma.takeover()
-            self._dispatch.emit(lambda: callback(message))
+
+            def finish() -> None:
+                if "重新启动" in message and "没有继续操作" not in message:
+                    self._snowluma_restart_hint = False
+                callback(message)
+
+            self._dispatch.emit(finish)
 
         threading.Thread(target=work, name="qq-bridge-takeover", daemon=True).start()
+
+    # ---------- SnowLuma 账号自动识别 ----------
+
+    def _choose_event_port(self, preferred: int, host: str, current: int = 0) -> int:
+        """选一个本插件能监听的事件端口，避免和 SnowLuma 自己的服务撞车。"""
+        preferred = max(0, min(65535, int(preferred or 0)))
+        current = max(0, min(65535, int(current or 0)))
+        if preferred and (preferred == current or port_is_free(host, preferred)):
+            return preferred
+        if current:
+            # 当前实例已经监听的端口优先保留，避免每次保存都换端口。
+            return current
+        for port in (*range(8766, 8800), *range(18000, 18021)):
+            if port_is_free(host, port):
+                return port
+        return 0
+
+    def _plan_snowluma_config(
+        self, base: dict[str, Any], probe: bool
+    ) -> dict[str, Any]:
+        """只做检测和规划，不改服务状态；返回要写入的设置和说明。"""
+        configured = str(base.get("snowluma_dir") or "").strip()
+        folder = detect_snowluma_dir(configured)
+        if folder is None and configured:
+            # 用户填的目录失效时，自动配置可以退回常见位置，避免直接卡死。
+            folder = detect_snowluma_dir("")
+        if folder is None:
+            return {
+                "ok": False,
+                "message": "没找到 SnowLuma 目录（需要包含 index.mjs 和 node.exe）。",
+                "updates": {},
+            }
+
+        detection = detect_account(folder, probe=probe)
+        if detection.account is None:
+            return {
+                "ok": False,
+                "message": (
+                    f"在 {folder} 里没有找到 OneBot 账号配置，"
+                    "先启动 SnowLuma 登录一次 QQ 再试。"
+                ),
+                "updates": {},
+            }
+        live = detection.live
+        if not probe and not live and detection.account.server is not None:
+            # 启动时不做认证探测，只用一个短连接判断实例是否已经在跑。
+            server = detection.account.server
+            live = port_open(server.connect_host, server.port, 0.3)
+
+        current_port = self.server.bound_port if self.server is not None else 0
+        port = self._choose_event_port(
+            int(base.get("http_port") or 0), str(base.get("http_host") or "127.0.0.1"), current_port
+        )
+        if not port:
+            return {
+                "ok": False,
+                "message": "事件接收端口都被占用了，请在连接页换一个监听端口。",
+                "updates": {},
+            }
+
+        url = snowluma_event_url(
+            str(base.get("http_host") or "127.0.0.1"),
+            port,
+            str(base.get("event_path") or "/onebot"),
+        )
+        token = str(base.get("event_secret") or "").strip()
+        result = configure_account(detection.account, url, token)
+        if result.server is None:
+            return {
+                "ok": False,
+                "message": result.message or "SnowLuma 没有可用的 HTTP 服务，自动配置失败。",
+                "updates": {},
+            }
+
+        updates = {
+            "snowluma_dir": str(folder),
+            "snowluma_http": result.server.base_url,
+            "access_token": result.server.token,
+            "event_secret": result.token,
+            "http_port": port,
+        }
+        parts = [f"已识别 SnowLuma 账号 {detection.account.describe()}"]
+        if result.created_server:
+            parts.append(f"已为账号启用 HTTP 服务（端口 {result.server.port}）")
+        if result.changed:
+            parts.append(f"已写入事件上报地址 {url}")
+            if live:
+                parts.append("需要重启 SnowLuma 才能让新的事件上报生效")
+        else:
+            parts.append(f"事件上报地址已配置：{url}")
+        if port != int(base.get("http_port") or 0):
+            parts.append(
+                f"事件接收端口由 {base.get('http_port')} 改为 {port}（原端口被占用）"
+            )
+        if not live:
+            parts.append("SnowLuma 当前没有运行，配置会在它启动后生效")
+        return {
+            "ok": True,
+            "message": "；".join(parts) + "。",
+            "updates": updates,
+            "detection": detection,
+            "account": detection.account,
+            "server": result.server,
+            "event_url": url,
+            "changed": result.changed,
+            "created_server": result.created_server,
+            "live": live,
+            "backup": str(result.backup or ""),
+        }
+
+    def _auto_configure_startup(self) -> None:
+        """插件启动时静默对齐 SnowLuma 账号和事件上报配置。"""
+        plan = self._plan_snowluma_config(self.settings, probe=False)
+        if not plan.get("ok"):
+            self._log(f"SnowLuma 自动配置跳过：{plan.get('message')}")
+            return
+        account = plan.get("account")
+        if account is not None:
+            self._last_account_info = account.describe()
+        self._snowluma_restart_hint = bool(plan.get("live") and plan.get("changed"))
+        updates = plan.get("updates") or {}
+        suffix = "；需要重启 SnowLuma 才能让事件上报生效" if self._snowluma_restart_hint else ""
+        if not any(self.settings.get(key) != value for key, value in updates.items()):
+            self._log(f"SnowLuma 自动配置：{plan.get('message')}{suffix}")
+            return
+        merged = normalize_settings({**self.settings, **updates})
+        try:
+            self.api.save_settings(updates)
+        except Exception as exc:
+            self._log(f"保存 SnowLuma 自动配置失败：{exc}")
+        self._persist_local_settings(merged)
+        self.settings = merged
+        self._log(f"SnowLuma 自动配置：{plan.get('message')}{suffix}")
+
+    def auto_configure_snowluma_async(
+        self,
+        callback: Callable[[bool, str, bool], None],
+        values: dict[str, Any] | None = None,
+    ) -> None:
+        """手动触发的自动识别；结果回主线程，第三个参数表示是否建议重启。"""
+        base = normalize_settings({**self.settings, **(values or {})})
+
+        def work() -> None:
+            try:
+                plan = self._plan_snowluma_config(base, probe=True)
+            except Exception as exc:
+                plan = {"ok": False, "message": f"自动配置出错：{exc}"}
+            self._dispatch.emit(lambda: self._finish_auto_config(plan, callback))
+
+        threading.Thread(
+            target=work, name="qq-bridge-auto-config", daemon=True
+        ).start()
+
+    def _finish_auto_config(
+        self, plan: dict[str, Any], callback: Callable[[bool, str, bool], None]
+    ) -> None:
+        if not plan.get("ok"):
+            message = str(plan.get("message") or "自动配置失败。")
+            self._log(f"SnowLuma 自动配置失败：{message}")
+            callback(False, message, False)
+            return
+        account = plan.get("account")
+        if account is not None:
+            self._last_account_info = account.describe()
+        result = self.apply_settings(plan.get("updates") or {})
+        message = str(plan.get("message") or "SnowLuma 自动配置完成。")
+        if not result.get("ok"):
+            callback(False, str(result.get("message") or message), False)
+            return
+        restart = bool(plan.get("live") and plan.get("changed"))
+        if restart and self.snowluma.status().get("managed"):
+            if self.snowluma.restart_owned():
+                message += " 已自动重启由插件启动的 SnowLuma。"
+                restart = False
+        self._snowluma_restart_hint = restart
+        self._log(message)
+        callback(True, message, restart)
 
     def _log(self, message: str) -> None:
         try:
@@ -667,7 +911,10 @@ class QQBridgeService(QObject):
                 self.store.runtime.get("qzone_last_check", 0) or 0
             ),
             "auto_start_snowluma": bool(self.settings["auto_start_snowluma"]),
+            "auto_config_snowluma": bool(self.settings["auto_config_snowluma"]),
             "snowluma_dir": self.settings["snowluma_dir"],
+            "snowluma_account": self._last_account_info,
+            "snowluma_restart_hint": self._snowluma_restart_hint,
             "vision_enabled": bool(self.settings["vision_enabled"]),
             "tts_engine": self.settings["tts_engine"],
             "tts_configured": self._tts_ready(),
@@ -676,8 +923,8 @@ class QQBridgeService(QObject):
             "tts_auto_start": bool(self.settings["tts_auto_start"]),
             "sovits_managed": self.sovits.status(),
             "custom_face_enabled": bool(self.settings["custom_face_enabled"]),
-            "custom_face_count": len(self._custom_faces)
-            or len(self.settings["custom_face_ids"]),
+            "custom_face_count": len(self._custom_face_ids()),
+            "sticker_count": len(self._enabled_stickers()),
             "snowluma_managed": self.snowluma.status(),
             "alive": self.alive.status(),
         }
@@ -1190,19 +1437,25 @@ class QQBridgeService(QObject):
                 return
 
         watch = self._is_watch_hit(message)
-        if not watch and not is_addressed(
+        addressed = is_addressed(
             message,
             self.settings["bot_name"],
             self.settings["group_trigger"],
             self.settings["reply_chance"],
-        ):
-            return
+        )
+        if not addressed:
+            # 群里选了“需要 @ 或叫名字”时，盯人名单也不能绕过触发条件；
+            # 盯人只在私聊和“所有消息都可以接”的群里免概率直接回复。
+            if message.is_group and self.settings["group_trigger"] == "at":
+                return
+            if not watch:
+                return
         if not text and not message.has_image:
             return
         self._reply_with_ai(message, text, watch=watch)
 
     def _is_watch_hit(self, message: Any) -> bool:
-        """盯人名单命中：私聊直接回；群里只认白名单群。"""
+        """盯人名单命中：私聊直接回；群里只认白名单群，且仍受 @/名字触发约束。"""
         if not self.is_watched(message.user_id):
             return False
         if message.is_private:
@@ -1327,6 +1580,9 @@ class QQBridgeService(QObject):
                 "在回复末尾加 [voice]，系统会用 TTS 把你这句话读成语音一起发出去。"
                 "不想发语音就不要加这个标记，也不要向对方解释这个标记。"
             )
+        sticker_prompt = self._sticker_prompt()
+        if sticker_prompt:
+            system_prompt += "\n\n" + sticker_prompt
         recent = self.store.recent(conversation, 9)
         if recent and recent[-1].get("text") == (text or "[图片]"):
             recent = recent[:-1]
@@ -1344,12 +1600,15 @@ class QQBridgeService(QObject):
                 self._log(f"AI 回复失败：{error}")
                 self.alive.report({"type": "affect", "event": "ai_error"})
                 return
-            cleaned = sanitize_reply(reply or "", self.settings["max_reply_chars"])
+            raw = str(reply or "")
+            raw, card_sticker = parse_sticker_tag(raw)
+            raw, card_face = parse_custom_face_tag(raw)
+            cleaned = sanitize_reply(raw, self.settings["max_reply_chars"])
             if not cleaned:
                 return
             cleaned, wants_voice = parse_voice_tag(cleaned)
             should_speak = self._should_tts(wants_voice)
-            faces, images = self._pick_extras(conversation, cleaned)
+            faces, images = self._pick_extras(conversation, cleaned, card_sticker)
             cleaned, explicit = parse_face_tags(cleaned)
             if explicit:
                 faces = explicit
@@ -1362,7 +1621,7 @@ class QQBridgeService(QObject):
                 self._send_segments(conversation, segments, cleaned or "[表情]")
             if should_speak:
                 self._speak_reply(conversation, cleaned)
-            custom_face = self._pick_custom_face()
+            custom_face = self._pick_custom_face(card_face)
             if custom_face:
                 self._send_custom_face(conversation, custom_face)
             self.store.append_recent(conversation, "assistant", cleaned)
@@ -1471,7 +1730,84 @@ class QQBridgeService(QObject):
             target=work, name="qq-bridge-vision-retry", daemon=True
         ).start()
 
-    def _pick_extras(self, conversation: str, text: str) -> tuple[list[str], list[str]]:
+    def _enabled_stickers(self) -> list[dict[str, Any]]:
+        items = self.settings.get("sticker_items") or []
+        return [
+            item
+            for item in items
+            if isinstance(item, dict) and item.get("enabled") and item.get("path")
+        ]
+
+    def _match_sticker(self, name: str) -> str:
+        """把 AI 写的文件名、去掉扩展名的名字或注释匹配到一张可用表情包。"""
+        target = str(name or "").strip().strip('"').casefold()
+        if not target:
+            return ""
+        items = self._enabled_stickers()
+        for item in items:
+            path = str(item.get("path") or "")
+            candidates = {
+                path.casefold(),
+                Path(path).name.casefold(),
+                Path(path).stem.casefold(),
+                str(item.get("note") or "").casefold(),
+            }
+            if target in candidates:
+                return path
+        for item in items:
+            path = str(item.get("path") or "")
+            candidates = (
+                Path(path).name.casefold(),
+                Path(path).stem.casefold(),
+                str(item.get("note") or "").casefold(),
+            )
+            if any(candidate and (target in candidate or candidate in target) for candidate in candidates):
+                return path
+        return ""
+
+    def _sticker_prompt(self) -> str:
+        parts: list[str] = []
+        items = self._enabled_stickers()
+        if items:
+            labels = []
+            for item in items[:30]:
+                name = Path(str(item.get("path") or "")).name
+                note = str(item.get("note") or "").strip()
+                labels.append(f"{name}（{note}）" if note else name)
+            parts.append(
+                "【可用表情包】\n"
+                + "、".join(labels)
+                + "\n如果其中某张适合当前回复，在回复末尾加 [sticker:文件名]，"
+                "系统会把它随回复一起发出去。只写文件名，不要写路径，也不要解释这个标记。"
+            )
+        face_ids = self._custom_face_ids() if self.settings["custom_face_enabled"] else []
+        if face_ids:
+            desc = {
+                str(item.get("emoji_id", "")): str(item.get("desc") or "").strip()
+                for item in self._custom_faces
+            }
+            notes = self.settings.get("custom_face_notes") or {}
+            descs = self.settings.get("custom_face_descs") or {}
+            labels = []
+            for emoji_id in face_ids:
+                note = str(
+                    notes.get(emoji_id)
+                    or descs.get(emoji_id)
+                    or desc.get(emoji_id)
+                    or ""
+                ).strip()
+                labels.append(f"{emoji_id}（{note}）" if note else emoji_id)
+            parts.append(
+                "【可用收藏表情】\n"
+                + "、".join(labels)
+                + "\n需要补一张 QQ 收藏表情时，在回复末尾加 [mface:id]，"
+                "id 只能用上面列出的；不要解释这个标记。"
+            )
+        return "\n\n".join(parts)
+
+    def _pick_extras(
+        self, conversation: str, text: str, explicit_sticker: str = ""
+    ) -> tuple[list[str], list[str]]:
         faces: list[str] = []
         images: list[str] = []
         if self.settings["auto_face"]:
@@ -1480,7 +1816,15 @@ class QQBridgeService(QObject):
             chance = max(self.settings["face_probability"], habit_chance * 0.5)
             if face_ids and random.random() < chance:
                 faces.append(random.choice(face_ids))
-        stickers = self.settings["sticker_paths"]
+        matched = self._match_sticker(explicit_sticker) if explicit_sticker else ""
+        if matched:
+            images.append(matched)
+            return faces, images
+        stickers = [
+            str(item.get("path") or "")
+            for item in self._enabled_stickers()
+            if item.get("path")
+        ]
         if stickers and random.random() < self.settings["sticker_probability"]:
             images.append(random.choice(stickers))
         return faces, images
@@ -1502,7 +1846,7 @@ class QQBridgeService(QObject):
 
         def work() -> None:
             try:
-                faces = _parse_custom_faces(client.fetch_custom_face_detail(50))
+                faces = _parse_custom_faces(client.fetch_custom_face_detail(100000))
             except Exception as exc:
                 faces = []
                 self._log(f"读取收藏表情失败：{exc}")
@@ -1522,17 +1866,35 @@ class QQBridgeService(QObject):
             target=work, name="qq-bridge-custom-face", daemon=True
         ).start()
 
-    def _pick_custom_face(self) -> str:
+    def _custom_face_ids(self) -> list[str]:
+        # 只使用设置里明确勾选过的收藏表情，读取到但没勾选的不放行。
+        return [item for item in self.settings.get("custom_face_ids") or [] if item]
+
+    def _pick_custom_face(self, explicit: str = "") -> str:
         if not self.settings["custom_face_enabled"]:
             return ""
-        ids = [item for item in self.settings["custom_face_ids"] if item]
+        ids = self._custom_face_ids()
         if not ids:
-            ids = [
-                str(item.get("emoji_id", ""))
+            return ""
+        target = str(explicit or "").strip()
+        if target:
+            if target in ids:
+                return target
+            notes = self.settings.get("custom_face_notes") or {}
+            descs = self.settings.get("custom_face_descs") or {}
+            desc = {
+                str(item.get("emoji_id", "")): str(item.get("desc") or "").strip()
                 for item in self._custom_faces
-                if item.get("emoji_id")
-            ]
-        if not ids:
+            }
+            for emoji_id in ids:
+                labels = {
+                    emoji_id,
+                    str(notes.get(emoji_id) or ""),
+                    str(descs.get(emoji_id) or ""),
+                    desc.get(emoji_id, ""),
+                }
+                if target in {label for label in labels if label}:
+                    return emoji_id
             return ""
         if random.random() >= self.settings["custom_face_probability"]:
             return ""
@@ -2145,12 +2507,20 @@ class QQBridgeService(QObject):
         lines = [
             f"SnowLuma：{state}（{self.settings['snowluma_http']}）",
             f"事件端口：{port or '未启动'}",
-            f"白名单：好友 {len(self.settings['allow_private'])} 个，群 {len(self.settings['allow_groups'])} 个；"
-            f"盯人 {len(self.settings['watch_users'])} 个",
-            f"记忆：{len(self.store.memories(500))} 条；黑话：{len(self.store.slang_terms())} 条",
-            f"QQ 空间：{'开启' if self.settings['qzone_enabled'] else '关闭'}；"
-            f"自动回复{'开启' if self.settings['qzone_auto_reply'] else '关闭'}",
         ]
+        if self._last_account_info:
+            lines.insert(1, f"自动识别账号：{self._last_account_info}")
+        if self._snowluma_restart_hint:
+            lines.insert(2, "SnowLuma 配置已更新，重启后事件上报才会生效")
+        lines.extend(
+            [
+                f"白名单：好友 {len(self.settings['allow_private'])} 个，群 {len(self.settings['allow_groups'])} 个；"
+                f"盯人 {len(self.settings['watch_users'])} 个",
+                f"记忆：{len(self.store.memories(500))} 条；黑话：{len(self.store.slang_terms())} 条",
+                f"QQ 空间：{'开启' if self.settings['qzone_enabled'] else '关闭'}；"
+                f"自动回复{'开启' if self.settings['qzone_auto_reply'] else '关闭'}",
+            ]
+        )
         alive = self.alive.status()
         if alive["enabled"]:
             if alive["available"]:
@@ -2468,6 +2838,4 @@ def _parse_custom_faces(data: Any) -> list[dict[str, str]]:
         elif isinstance(item, str) and item.strip() and item.strip() not in seen:
             seen.add(item.strip())
             result.append({"emoji_id": item.strip(), "desc": "", "url": ""})
-        if len(result) >= 200:
-            break
     return result

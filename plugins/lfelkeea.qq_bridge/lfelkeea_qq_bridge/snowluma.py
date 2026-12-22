@@ -569,6 +569,16 @@ class SnowLumaManager:
 
     # ---------- 接管 ----------
 
+    def restart_owned(self) -> bool:
+        """只重启由插件自己启动的实例，用来应用新的 SnowLuma 配置。"""
+        with self._lock:
+            process = self._process
+            if process is None or not process.is_alive():
+                return False
+        self.stop()
+        self.start_async(force=True)
+        return True
+
     def takeover(self) -> str:
         """结束旧的 SnowLuma（含手动启动的实例），再由插件后台启动。"""
         with self._lock:

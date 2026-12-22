@@ -11,6 +11,10 @@ from typing import Any
 
 
 _FACE_RE = re.compile(r"\[face:(\d{1,4})\]", re.IGNORECASE)
+_STICKER_RE = re.compile(r"\[(?:sticker|表情包):([^\]]{1,120})\]", re.IGNORECASE)
+_CUSTOM_FACE_RE = re.compile(
+    r"\[(?:mface|收藏表情):([^\]\s]{1,80})\]", re.IGNORECASE
+)
 _SILENT_RE = re.compile(r"\[(?:silent|quiet|安静|不说话)\]", re.IGNORECASE)
 _VOICE_RE = re.compile(r"[\[【](?:voice|语音|发语音)[\]】]", re.IGNORECASE)
 _CQ_RE = re.compile(r"\[CQ:([a-zA-Z0-9_.-]+)((?:,[^\]]*)?)\]")
@@ -303,6 +307,26 @@ def parse_face_tags(text: str) -> tuple[str, list[str]]:
             faces.append(face_id)
     cleaned = _FACE_RE.sub("", text or "")
     return cleaned, faces[:3]
+
+
+def parse_sticker_tag(text: str) -> tuple[str, str]:
+    """AI 用 [sticker:文件名/注释] 定向指定要发的本地表情包，返回清理后的文本和名称。"""
+    value = str(text or "")
+    match = _STICKER_RE.search(value)
+    name = match.group(1).strip() if match else ""
+    if match:
+        value = _STICKER_RE.sub("", value)
+    return value, name
+
+
+def parse_custom_face_tag(text: str) -> tuple[str, str]:
+    """AI 用 [mface:id] 定向指定要发的 QQ 收藏表情。"""
+    value = str(text or "")
+    match = _CUSTOM_FACE_RE.search(value)
+    emoji_id = match.group(1).strip() if match else ""
+    if match:
+        value = _CUSTOM_FACE_RE.sub("", value)
+    return value, emoji_id
 
 
 def parse_voice_tag(text: str) -> tuple[str, bool]:

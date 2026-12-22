@@ -201,6 +201,20 @@ class TextTests(unittest.TestCase):
             text.is_addressed(parsed, "小猫", group_trigger="all", reply_chance=1.0)
         )
 
+    def test_sticker_and_custom_face_tags(self) -> None:
+        cleaned, name = text.parse_sticker_tag("好喵[sticker:happy.png]")
+        self.assertEqual(cleaned, "好喵")
+        self.assertEqual(name, "happy.png")
+        cleaned, name = text.parse_sticker_tag("好喵[表情包:开心]")
+        self.assertEqual(cleaned, "好喵")
+        self.assertEqual(name, "开心")
+        cleaned, emoji_id = text.parse_custom_face_tag("好喵[mface:face-a]")
+        self.assertEqual(cleaned, "好喵")
+        self.assertEqual(emoji_id, "face-a")
+        cleaned, emoji_id = text.parse_custom_face_tag("好喵[收藏表情:face-b]")
+        self.assertEqual(cleaned, "好喵")
+        self.assertEqual(emoji_id, "face-b")
+
     def test_sanitize_and_segments(self) -> None:
         self.assertEqual(text.sanitize_reply("[silent]"), "")
         cleaned = text.sanitize_reply("**你好**\n- 在的\n```py\nx\n```", 100)
@@ -441,6 +455,10 @@ class OneBotServerTests(unittest.TestCase):
         self.assertEqual(self.seen[-1]["path"], "/fetch_custom_face_detail")
         self.assertEqual(self.seen[-1]["body"], {"count": 30})
 
+        # 默认请求全量收藏，不再卡在 50 或 200。
+        client.fetch_custom_face_detail()
+        self.assertEqual(self.seen[-1]["body"], {"count": 100000})
+
         client.send_custom_face("face-a", user_id="10001")
         body = self.seen[-1]["body"]
         self.assertEqual(self.seen[-1]["path"], "/send_custom_face")
@@ -567,6 +585,109 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(settings["custom_face_ids"], ["face-a", "face-b"])
         self.assertEqual(settings["custom_face_probability"], 1.0)
 
+    def test_sticker_items_normalize_and_match(self) -> None:
+        # 旧版只有 sticker_paths 时，自动迁移成“全部可用、无注释”。
+        migrated = normalize_settings(
+            {"sticker_paths": ["C:/stickers/a.png", "C:/stickers/b.png"]}
+        )
+        self.assertEqual(
+            migrated["sticker_items"],
+            [
+                {"path": "C:/stickers/a.png", "enabled": True, "note": ""},
+                {"path": "C:/stickers/b.png", "enabled": True, "note": ""},
+            ],
+        )
+        self.assertEqual(
+            migrated["sticker_paths"], ["C:/stickers/a.png", "C:/stickers/b.png"]
+        )
+
+        normalized = normalize_settings(
+            {
+                "sticker_items": [
+                    {"path": "C:/stickers/a.png", "enabled": False, "note": "生气"},
+                    {"path": "C:/stickers/b.png", "enabled": True, "note": "开心"},
+                    "C:/stickers/b.png",
+                ]
+            }
+        )
+        self.assertEqual(
+            normalized["sticker_items"],
+            [
+                {"path": "C:/stickers/a.png", "enabled": False, "note": "生气"},
+                {"path": "C:/stickers/b.png", "enabled": True, "note": "开心"},
+            ],
+        )
+        self.assertEqual(normalized["sticker_paths"], ["C:/stickers/b.png"])
+
+        api, service = self.make_service(
+            {"sticker_items": normalized["sticker_items"], "sticker_probability": 0.0}
+        )
+        self.assertEqual(service._match_sticker("开心"), "C:/stickers/b.png")
+        self.assertEqual(service._match_sticker("b.png"), "C:/stickers/b.png")
+        self.assertEqual(service._match_sticker("生气"), "")
+        prompt = service._sticker_prompt()
+        self.assertIn("b.png（开心）", prompt)
+        self.assertNotIn("a.png", prompt)
+        _, images = service._pick_extras("group:123456", "好耶", "b")
+        self.assertEqual(images, ["C:/stickers/b.png"])
+        self.assertEqual(len(api.chat_calls), 0)
+
+    def test_custom_face_selection_and_notes(self) -> None:
+        default_all = normalize_settings({"custom_face_ids": []})
+        self.assertFalse(default_all["custom_face_use_all"])
+        explicit = normalize_settings({"custom_face_ids": ["face-a"]})
+        self.assertFalse(explicit["custom_face_use_all"])
+        cleared = normalize_settings(
+            {"custom_face_ids": [], "custom_face_use_all": True}
+        )
+        self.assertFalse(cleared["custom_face_use_all"])
+        notes = normalize_settings(
+            {
+                "custom_face_notes": {"face-a": "  撒娇   用  ", "": "x"},
+                "custom_face_descs": {"face-a": "  软软   猫  ", "": "x"},
+            }
+        )
+        self.assertEqual(notes["custom_face_notes"], {"face-a": "撒娇 用"})
+        self.assertEqual(notes["custom_face_descs"], {"face-a": "软软 猫"})
+
+        api, service = self.make_service(
+            {
+                "custom_face_enabled": True,
+                "custom_face_probability": 1.0,
+                "custom_face_ids": ["face-a", "face-b"],
+                "custom_face_notes": {"face-a": "撒娇用"},
+                "custom_face_descs": {"face-a": "软猫"},
+            }
+        )
+        service._custom_faces = [
+            {"emoji_id": "face-a", "desc": "猫猫", "url": ""},
+            {"emoji_id": "face-b", "desc": "大笑", "url": ""},
+        ]
+        prompt = service._sticker_prompt()
+        self.assertIn("face-a（撒娇用）", prompt)
+        self.assertIn("face-b（大笑）", prompt)
+        self.assertEqual(service._pick_custom_face("撒娇用"), "face-a")
+        self.assertEqual(service._pick_custom_face("软猫"), "face-a")
+        self.assertEqual(service._pick_custom_face("大笑"), "face-b")
+        self.assertEqual(service._pick_custom_face("不存在"), "")
+
+    def test_all_custom_faces_are_listed_in_prompt(self) -> None:
+        ids = [f"face-{index:03d}" for index in range(260)]
+        api, service = self.make_service(
+            {
+                "custom_face_enabled": True,
+                "custom_face_ids": ids,
+                "custom_face_probability": 0.0,
+            }
+        )
+        service._custom_faces = [
+            {"emoji_id": emoji_id, "desc": "", "url": ""} for emoji_id in ids
+        ]
+        prompt = service._sticker_prompt()
+        self.assertIn(ids[0], prompt)
+        self.assertIn(ids[-1], prompt)
+        self.assertEqual(len(service._custom_face_ids()), 260)
+
     def test_whitelist(self) -> None:
         api, service = self.make_service()
         self.assertTrue(service.is_allowed("group:123456"))
@@ -653,7 +774,7 @@ class ServiceTests(unittest.TestCase):
         service._on_event_main(payload)
         self.assertEqual(len(api.chat_calls), 1)
 
-    def test_watch_user_private_and_whitelisted_group(self) -> None:
+    def test_watch_user_private_and_group_trigger(self) -> None:
         api, service = self.make_service(
             {"watch_users": ["55555"], "reply_chance": 0.0}
         )
@@ -663,25 +784,41 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(service.client.sent[-1][0], "private:55555")
         self.assertEqual(len(api.chat_calls), 1)
 
-        # 盯人在白名单群里：不用 @，也不受接话概率限制。
+        # 「需要 @ 或叫名字」的群里，盯人也不能绕过触发条件。
         service.client.event.clear()
         payload = group_event("随便说说", message_id=102)
         payload["user_id"] = 55555
         payload["message"] = [{"type": "text", "data": {"text": "随便说说"}}]
         service._on_event_main(payload)
+        self.assertFalse(service.client.event.wait(0.2))
+        self.assertEqual(len(api.chat_calls), 1)
+
+        # 被 @ 后照常回复。
+        service.client.event.clear()
+        service._on_event_main(group_event("随便说说", message_id=103))
         self.assertTrue(service.client.event.wait(2))
         self.assertEqual(service.client.sent[-1][0], "group:123456")
         self.assertEqual(len(api.chat_calls), 2)
 
+        # “所有消息都可以接”时，盯人仍然免概率直接回复。
+        service.settings["group_trigger"] = "all"
+        service.client.event.clear()
+        chance_zero = group_event("随便说说", message_id=104)
+        chance_zero["user_id"] = 55555
+        chance_zero["message"] = [{"type": "text", "data": {"text": "随便说说"}}]
+        service._on_event_main(chance_zero)
+        self.assertTrue(service.client.event.wait(2))
+        self.assertEqual(len(api.chat_calls), 3)
+
         # 盯人在非白名单群里：不响应。
         service.client.event.clear()
-        outsider = group_event("随便说说", message_id=103)
+        outsider = group_event("随便说说", message_id=105)
         outsider["group_id"] = 999999
         outsider["user_id"] = 55555
         outsider["message"] = [{"type": "text", "data": {"text": "随便说说"}}]
         service._on_event_main(outsider)
         self.assertFalse(service.client.event.wait(0.2))
-        self.assertEqual(len(api.chat_calls), 2)
+        self.assertEqual(len(api.chat_calls), 3)
 
     def test_watch_user_management(self) -> None:
         api, service = self.make_service()
@@ -776,7 +913,11 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(service._pick_custom_face(), "")
         service.settings["custom_face_probability"] = 1.0
         service.settings["custom_face_ids"] = []
+        service.settings["custom_face_use_all"] = True
         service._custom_faces = [{"emoji_id": "face-b", "desc": "", "url": ""}]
+        # 读取过但没勾选的表情不能自动放行，即使旧配置里 use_all 还是 true。
+        self.assertEqual(service._pick_custom_face(), "")
+        service.settings["custom_face_ids"] = ["face-b"]
         self.assertEqual(service._pick_custom_face(), "face-b")
 
     def test_parse_custom_faces(self) -> None:
@@ -792,6 +933,11 @@ class ServiceTests(unittest.TestCase):
         )
         self.assertEqual([item["emoji_id"] for item in faces], ["a", "b", "c", "d"])
         self.assertEqual(faces[0]["desc"], "猫猫")
+
+        many = [
+            {"emoji_id": f"face-{index:03d}", "desc": ""} for index in range(350)
+        ]
+        self.assertEqual(len(_parse_custom_faces(many)), 350)
 
     def test_owner_command(self) -> None:
         api, service = self.make_service()

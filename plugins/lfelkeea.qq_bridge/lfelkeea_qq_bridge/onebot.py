@@ -39,7 +39,12 @@ class OneBotClient:
         except (TypeError, ValueError):
             self.timeout = 8.0
 
-    def call(self, action: str, params: dict[str, Any] | None = None) -> Any:
+    def call(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
         name = str(action or "").strip().lstrip("/")
         if not name:
             raise OneBotError("缺少 OneBot 动作名。")
@@ -50,7 +55,9 @@ class OneBotClient:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(
+                request, timeout=max(self.timeout, float(timeout or 0))
+            ) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -196,9 +203,12 @@ class OneBotClient:
 
     # ---------- 收藏表情 ----------
 
-    def fetch_custom_face_detail(self, count: int = 50) -> Any:
+    def fetch_custom_face_detail(self, count: int = 100000) -> Any:
+        # SnowLuma 会先取完整列表再截取 count，所以传入足够大的值即可拿到全部收藏。
         return self.call(
-            "fetch_custom_face_detail", {"count": max(1, min(200, int(count)))}
+            "fetch_custom_face_detail",
+            {"count": max(1, int(count))},
+            timeout=30.0,
         )
 
     def send_custom_face(

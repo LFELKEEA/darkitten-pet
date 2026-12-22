@@ -3,12 +3,15 @@ from __future__ import annotations
 """QQ 桥接的设置窗口：连接、白名单、人格、记忆、黑话、习惯、空间和诊断。"""
 
 import re
+import threading
 import time
+import urllib.request
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Any
 
-from PySide6.QtCore import Qt, QPoint, QTimer, QUrl
-from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication
+from PySide6.QtCore import Qt, QPoint, QTimer, QUrl, Signal
+from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -301,10 +304,290 @@ class _DragHeader(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class _ImagePreviewDialog(QDialog):
+    """表情包大图预览。"""
+
+    def __init__(self, title: str, pixmap: QPixmap, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"预览 · {title}" if title else "预览")
+        self.setMinimumSize(320, 240)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 10)
+        label = QLabel()
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if pixmap is None or pixmap.isNull():
+            label.setText("无法预览这张图片")
+        else:
+            label.setPixmap(
+                pixmap.scaled(
+                    560,
+                    500,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        layout.addWidget(label, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+
+
+class _CustomFacePickerDialog(QDialog):
+    """读取全部收藏表情后，勾选要载入的那些；描述和注释都可以直接改。"""
+
+    def __init__(
+        self,
+        parent: "QQBridgeDialog",
+        faces: list[dict[str, str]],
+        selected_ids: list[str],
+        notes: dict[str, str],
+        descs: dict[str, str],
+        ensure_face,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("选择收藏表情")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setMinimumSize(760, 540)
+        self.resize(860, 620)
+        self._parent = parent
+        self._ensure_face = ensure_face
+        self._notes = dict(notes)
+        self._descs = dict(descs)
+        self._selected = set(selected_ids)
+        self._labels: dict[str, list[QLabel]] = {}
+        self._pixmaps: dict[str, QPixmap] = {}
+        self._preview_pending: dict[str, str] = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(8)
+        hint = QLabel(
+            f"已读取全部 {len(faces)} 个收藏表情。勾选想放进桥接的那些，"
+            "描述和注释可以直接双击修改，然后点「载入所选」。"
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(len(faces), 5)
+        self.table.setHorizontalHeaderLabels(
+            ["选择", "预览", "描述（可修改）", "ID", "注释（怎么用）"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(
+            QTableWidget.EditTrigger.DoubleClicked
+            | QTableWidget.EditTrigger.EditKeyPressed
+        )
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(1, 58)
+        self.table.cellDoubleClicked.connect(self._preview_item)
+        self.table.itemChanged.connect(self._update_status)
+        layout.addWidget(self.table, 1)
+
+        bottom = QHBoxLayout()
+        self.status = QLabel("")
+        bottom.addWidget(self.status, 1)
+        check_all = QPushButton("全选")
+        check_all.setObjectName("ghost")
+        check_all.clicked.connect(lambda: self._check_all(True))
+        uncheck_all = QPushButton("全不选")
+        uncheck_all.setObjectName("ghost")
+        uncheck_all.clicked.connect(lambda: self._check_all(False))
+        cancel = QPushButton("取消")
+        cancel.setObjectName("ghost")
+        cancel.clicked.connect(self.reject)
+        accept = QPushButton("载入所选")
+        accept.clicked.connect(self._accept)
+        bottom.addWidget(check_all)
+        bottom.addWidget(uncheck_all)
+        bottom.addWidget(cancel)
+        bottom.addWidget(accept)
+        layout.addLayout(bottom)
+
+        if parent is not None:
+            parent._face_bytes.connect(self._on_face_bytes)
+        for row, face in enumerate(faces):
+            self._add_row(row, face)
+        self._update_status()
+
+    def _add_row(self, row: int, face: dict[str, str]) -> None:
+        emoji_id = str(face.get("emoji_id") or "").strip()
+        url = str(face.get("url") or "").strip()
+        check = QTableWidgetItem("")
+        check.setFlags(
+            Qt.ItemFlag.ItemIsEnabled
+            | Qt.ItemFlag.ItemIsSelectable
+            | Qt.ItemFlag.ItemIsUserCheckable
+        )
+        check.setCheckState(
+            Qt.CheckState.Checked
+            if emoji_id in self._selected
+            else Qt.CheckState.Unchecked
+        )
+        self.table.setItem(row, 0, check)
+
+        preview = QLabel()
+        preview.setFixedSize(48, 48)
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setProperty("face_url", url)
+        self.table.setCellWidget(row, 1, preview)
+        if url:
+            self._labels.setdefault(url, []).append(preview)
+            cached = self._parent._face_cache.get(url) if self._parent is not None else b""
+            if cached:
+                self._set_pixmap(url, cached)
+            else:
+                preview.setText("…")
+                preview.setToolTip("正在读取预览")
+                self._ensure_face(url)
+        else:
+            preview.setText("无图")
+
+        desc = str(self._descs.get(emoji_id) or face.get("desc") or "").strip()
+        self.table.setItem(row, 2, QTableWidgetItem(desc))
+        id_item = QTableWidgetItem(emoji_id)
+        id_item.setData(Qt.ItemDataRole.UserRole, url)
+        id_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        self.table.setItem(row, 3, id_item)
+        self.table.setItem(
+            row, 4, QTableWidgetItem(str(self._notes.get(emoji_id) or ""))
+        )
+        self.table.setRowHeight(row, 56)
+
+    def _set_pixmap(self, url: str, data: bytes) -> None:
+        pixmap = QPixmap()
+        if data:
+            pixmap.loadFromData(data)
+        if pixmap.isNull():
+            self._pixmaps.pop(url, None)
+            for label in self._labels.get(url, []):
+                label.setText("失效")
+                label.setToolTip("图片下载失败或格式不支持")
+            return
+        self._pixmaps[url] = pixmap
+        for label in self._labels.get(url, []):
+            label.setText("")
+            label.setPixmap(
+                pixmap.scaled(
+                    48,
+                    48,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+
+    def _on_face_bytes(self, url: str, data: bytes) -> None:
+        if url not in self._labels:
+            return
+        self._set_pixmap(url, data)
+        title = self._preview_pending.pop(url, "")
+        if title:
+            pixmap = self._pixmaps.get(url)
+            if pixmap is None:
+                self._parent._notify(f"预览失败：{title}", False)
+            else:
+                _ImagePreviewDialog(title, pixmap, self).exec()
+
+    def _preview_item(self, row: int, column: int) -> None:
+        if column != 1:
+            return
+        item = self.table.item(row, 3)
+        if item is None:
+            return
+        emoji_id = item.text().strip()
+        url = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not url:
+            self._parent._notify("这个收藏表情没有预览地址。", False)
+            return
+        pixmap = self._pixmaps.get(url)
+        if pixmap is not None:
+            _ImagePreviewDialog(f"{emoji_id} · 收藏表情", pixmap, self).exec()
+            return
+        self._preview_pending[url] = f"{emoji_id} · 收藏表情"
+        self._ensure_face(url)
+
+    def _check_all(self, checked: bool) -> None:
+        self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 0)
+                if item is not None:
+                    item.setCheckState(
+                        Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                    )
+        finally:
+            self.table.blockSignals(False)
+        self._update_status()
+
+    def _update_status(self) -> None:
+        selected = sum(
+            1
+            for row in range(self.table.rowCount())
+            if self.table.item(row, 0) is not None
+            and self.table.item(row, 0).checkState() == Qt.CheckState.Checked
+        )
+        self.status.setText(
+            f"共 {self.table.rowCount()} 个，已勾选 {selected} 个；"
+            "只会载入勾选的这些。"
+        )
+
+    def selected_rows(self) -> list[dict[str, str]]:
+        rows: list[dict[str, str]] = []
+        for row in range(self.table.rowCount()):
+            check = self.table.item(row, 0)
+            id_item = self.table.item(row, 3)
+            if (
+                check is None
+                or id_item is None
+                or check.checkState() != Qt.CheckState.Checked
+            ):
+                continue
+            desc_item = self.table.item(row, 2)
+            note_item = self.table.item(row, 4)
+            rows.append(
+                {
+                    "emoji_id": id_item.text().strip(),
+                    "url": str(id_item.data(Qt.ItemDataRole.UserRole) or ""),
+                    "desc": desc_item.text().strip() if desc_item else "",
+                    "note": note_item.text().strip() if note_item else "",
+                }
+            )
+        return rows
+
+    def _accept(self) -> None:
+        if not self.selected_rows():
+            answer = QMessageBox.question(
+                self,
+                "没有勾选",
+                "没有勾选任何收藏表情，载入后会清空桥接里的收藏表情列表。继续吗？",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.accept()
+
+
 class QQBridgeDialog(QDialog):
+    _face_bytes = Signal(str, bytes)
+
     def __init__(self, service: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.service = service
+        self._face_cache: dict[str, bytes] = {}
+        self._face_loading: set[str] = set()
+        self._face_queue: Queue[str] = Queue()
+        self._face_worker_lock = threading.Lock()
+        self._face_workers_started = False
+        self._pending_face_preview: dict[str, str] = {}
+        self._custom_faces_cleared = False
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("QQ 桥接 · 设置")
         self.setWindowFlags(
@@ -355,6 +638,7 @@ class QQBridgeDialog(QDialog):
     # ---------- 布局 ----------
 
     def _build(self) -> None:
+        self._face_bytes.connect(self._on_face_bytes)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 14, 14, 14)
         outer.setSpacing(0)
@@ -467,6 +751,25 @@ class QQBridgeDialog(QDialog):
         self.owner_edit.setPlaceholderText("你的 QQ 号，用指令管理和接收提醒")
         form.addRow("HTTP 地址", self.http_edit)
         form.addRow("Access Token", self.token_edit)
+        self.auto_config_snowluma = QCheckBox("自动识别并配置当前登录的 SnowLuma 账号")
+        self.auto_config_snowluma.setToolTip(
+            "读取 SnowLuma 的 config/onebot_*.json，优先选择正在登录的账号，"
+            "否则选择最近使用的账号；自动补好 HTTP 地址、令牌和事件上报，"
+            "修改前会备份原配置。"
+        )
+        self.account_label = QLabel("")
+        self.account_label.setObjectName("hint")
+        self.account_label.setWordWrap(True)
+        auto_config_btn = QPushButton("识别并配置")
+        auto_config_btn.setObjectName("ghost")
+        auto_config_btn.setToolTip("立刻检测一次，并把结果写入 SnowLuma 配置")
+        auto_config_btn.clicked.connect(self._auto_configure_snowluma)
+        account_row = QHBoxLayout()
+        account_row.setSpacing(6)
+        account_row.addWidget(auto_config_btn)
+        account_row.addWidget(self.account_label, 1)
+        form.addRow("", self.auto_config_snowluma)
+        form.addRow("", account_row)
         form.addRow("主人 QQ", self.owner_edit)
         layout.addWidget(form_box)
 
@@ -941,30 +1244,123 @@ class QQBridgeDialog(QDialog):
         self.sticker_chance.setRange(0.0, 1.0)
         self.sticker_chance.setSingleStep(0.01)
         self.sticker_chance.setDecimals(2)
-        self.sticker_paths_edit = QPlainTextEdit()
-        self.sticker_paths_edit.setFixedHeight(80)
-        self.sticker_paths_edit.setPlaceholderText("每行一个本地图片路径")
+        self.sticker_table = QTableWidget(0, 4)
+        self.sticker_table.setHorizontalHeaderLabels(["可用", "预览", "文件", "注释（怎么用）"])
+        self.sticker_table.verticalHeader().setVisible(False)
+        self.sticker_table.setFixedHeight(190)
+        self.sticker_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
+        )
+        self.sticker_table.setSelectionMode(
+            QTableWidget.SelectionMode.ExtendedSelection
+        )
+        self.sticker_table.setEditTriggers(
+            QTableWidget.EditTrigger.DoubleClicked
+            | QTableWidget.EditTrigger.EditKeyPressed
+        )
+        sticker_header = self.sticker_table.horizontalHeader()
+        sticker_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        sticker_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        sticker_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        sticker_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.sticker_table.setColumnWidth(1, 58)
+        self.sticker_table.cellDoubleClicked.connect(self._preview_sticker_item)
+        self.sticker_status = _hint("还没有添加表情包。添加后勾选「可用」，AI 才会定向选用。")
+        sticker_box = QWidget()
+        sticker_layout = QVBoxLayout(sticker_box)
+        sticker_layout.setContentsMargins(0, 0, 0, 0)
+        sticker_layout.setSpacing(6)
+        sticker_layout.addWidget(self.sticker_table)
+        sticker_row = QHBoxLayout()
+        add_sticker_btn = QPushButton("添加表情包")
+        add_sticker_btn.clicked.connect(self._add_stickers)
+        check_stickers_btn = QPushButton("全选可用")
+        check_stickers_btn.setObjectName("ghost")
+        check_stickers_btn.clicked.connect(lambda: self._check_all_stickers(True))
+        uncheck_stickers_btn = QPushButton("全不选")
+        uncheck_stickers_btn.setObjectName("ghost")
+        uncheck_stickers_btn.clicked.connect(lambda: self._check_all_stickers(False))
+        delete_stickers_btn = QPushButton("删除所选")
+        delete_stickers_btn.setObjectName("ghost")
+        delete_stickers_btn.clicked.connect(self._delete_selected_stickers)
+        clear_stickers_btn = QPushButton("一键删除全部")
+        clear_stickers_btn.setObjectName("ghost")
+        clear_stickers_btn.clicked.connect(self._clear_stickers)
+        sticker_row.addWidget(add_sticker_btn)
+        sticker_row.addStretch(1)
+        sticker_row.addWidget(delete_stickers_btn)
+        sticker_row.addWidget(clear_stickers_btn)
+        sticker_layout.addLayout(sticker_row)
+        sticker_check_row = QHBoxLayout()
+        sticker_check_row.addWidget(check_stickers_btn)
+        sticker_check_row.addWidget(uncheck_stickers_btn)
+        sticker_check_row.addStretch(1)
+        sticker_layout.addLayout(sticker_check_row)
+        sticker_layout.addWidget(self.sticker_status)
 
         self.custom_face_enabled = QCheckBox("AI 回复时按概率附带一个收藏表情")
         self.custom_face_probability = QDoubleSpinBox()
         self.custom_face_probability.setRange(0.0, 1.0)
         self.custom_face_probability.setSingleStep(0.01)
         self.custom_face_probability.setDecimals(2)
-        self.custom_face_list = QListWidget()
-        self.custom_face_list.setFixedHeight(120)
-        self.custom_face_status = _hint("还没有读取收藏表情。")
+        self.custom_face_table = QTableWidget(0, 5)
+        self.custom_face_table.setHorizontalHeaderLabels(
+            ["可用", "预览", "描述", "ID", "注释（怎么用）"]
+        )
+        self.custom_face_table.verticalHeader().setVisible(False)
+        self.custom_face_table.setFixedHeight(190)
+        self.custom_face_table.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
+        )
+        self.custom_face_table.setSelectionMode(
+            QTableWidget.SelectionMode.ExtendedSelection
+        )
+        self.custom_face_table.setEditTriggers(
+            QTableWidget.EditTrigger.DoubleClicked
+            | QTableWidget.EditTrigger.EditKeyPressed
+        )
+        face_header = self.custom_face_table.horizontalHeader()
+        face_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        face_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        face_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        face_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        face_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.custom_face_table.setColumnWidth(1, 58)
+        self.custom_face_table.cellDoubleClicked.connect(self._preview_custom_face_item)
+        self.custom_face_status = _hint(
+            "还没有载入收藏表情，点「读取全部收藏表情」后勾选。"
+        )
         custom_face_box = QWidget()
         custom_face_layout = QVBoxLayout(custom_face_box)
         custom_face_layout.setContentsMargins(0, 0, 0, 0)
         custom_face_layout.setSpacing(6)
-        custom_face_layout.addWidget(self.custom_face_list)
         custom_face_row = QHBoxLayout()
-        refresh_custom_faces_btn = QPushButton("读取收藏表情")
-        refresh_custom_faces_btn.setObjectName("ghost")
-        refresh_custom_faces_btn.clicked.connect(self._refresh_custom_faces)
+        self.refresh_custom_faces_btn = QPushButton("读取全部收藏表情")
+        self.refresh_custom_faces_btn.setObjectName("ghost")
+        self.refresh_custom_faces_btn.clicked.connect(self._refresh_custom_faces)
+        check_faces_btn = QPushButton("全选可用")
+        check_faces_btn.setObjectName("ghost")
+        check_faces_btn.clicked.connect(lambda: self._check_all_custom_faces(True))
+        uncheck_faces_btn = QPushButton("全不选")
+        uncheck_faces_btn.setObjectName("ghost")
+        uncheck_faces_btn.clicked.connect(lambda: self._check_all_custom_faces(False))
+        delete_faces_btn = QPushButton("删除所选")
+        delete_faces_btn.setObjectName("ghost")
+        delete_faces_btn.clicked.connect(self._delete_selected_custom_faces)
+        clear_faces_btn = QPushButton("一键删除全部")
+        clear_faces_btn.setObjectName("ghost")
+        clear_faces_btn.clicked.connect(self._clear_custom_faces)
+        custom_face_row.addWidget(self.refresh_custom_faces_btn)
         custom_face_row.addWidget(self.custom_face_status, 1)
-        custom_face_row.addWidget(refresh_custom_faces_btn)
         custom_face_layout.addLayout(custom_face_row)
+        custom_face_layout.addWidget(self.custom_face_table)
+        custom_face_check_row = QHBoxLayout()
+        custom_face_check_row.addWidget(check_faces_btn)
+        custom_face_check_row.addWidget(uncheck_faces_btn)
+        custom_face_check_row.addStretch(1)
+        custom_face_check_row.addWidget(delete_faces_btn)
+        custom_face_check_row.addWidget(clear_faces_btn)
+        custom_face_layout.addLayout(custom_face_check_row)
 
         self.auto_face = QCheckBox("自动附带 QQ 表情")
         self.local_echo = QCheckBox("把发出的消息在桌宠气泡里复述")
@@ -996,7 +1392,7 @@ class QQBridgeDialog(QDialog):
         form.addRow("表情编号", self.face_ids_edit)
         form.addRow("表情附带概率", self.face_chance)
         form.addRow("表情包概率", self.sticker_chance)
-        form.addRow("表情包路径", self.sticker_paths_edit)
+        form.addRow("表情包（勾选可用）", sticker_box)
         form.addRow("", self.custom_face_enabled)
         form.addRow("收藏表情概率", self.custom_face_probability)
         form.addRow("可用收藏表情", custom_face_box)
@@ -1292,56 +1688,521 @@ class QQBridgeDialog(QDialog):
 
     # ---------- 数据填充 ----------
 
-    def _fill_custom_faces(
-        self, ids: list[str], faces: list[dict[str, str]] | None = None
+    def _sticker_rows(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for row in range(self.sticker_table.rowCount()):
+            path_item = self.sticker_table.item(row, 2)
+            if path_item is None:
+                continue
+            check = self.sticker_table.item(row, 0)
+            note_item = self.sticker_table.item(row, 3)
+            rows.append(
+                {
+                    "path": str(
+                        path_item.data(Qt.ItemDataRole.UserRole) or path_item.text()
+                    ),
+                    "enabled": bool(
+                        check is not None
+                        and check.checkState() == Qt.CheckState.Checked
+                    ),
+                    "note": note_item.text().strip() if note_item else "",
+                }
+            )
+        return rows
+
+    def _update_sticker_status(self) -> None:
+        total = self.sticker_table.rowCount()
+        enabled = sum(1 for row in self._sticker_rows() if row["enabled"])
+        if not total:
+            self.sticker_status.setText(
+                "还没有添加表情包。添加后勾选「可用」，AI 才会定向选用。"
+            )
+        else:
+            self.sticker_status.setText(
+                f"共 {total} 张，{enabled} 张可用；注释会写进 AI 提示词，"
+                "例如「被夸时害羞」。删除只移出列表，不会删除图片文件。"
+            )
+
+    def _add_sticker_row(self, path: str, enabled: bool = True, note: str = "") -> None:
+        row = self.sticker_table.rowCount()
+        self.sticker_table.insertRow(row)
+        self.sticker_table.setRowHeight(row, 56)
+        check = QTableWidgetItem("")
+        check.setFlags(
+            Qt.ItemFlag.ItemIsEnabled
+            | Qt.ItemFlag.ItemIsSelectable
+            | Qt.ItemFlag.ItemIsUserCheckable
+        )
+        check.setCheckState(
+            Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked
+        )
+        self.sticker_table.setItem(row, 0, check)
+        preview = QLabel()
+        preview.setFixedSize(48, 48)
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pixmap = QPixmap(path)
+        if pixmap.isNull():
+            preview.setText("?")
+            preview.setToolTip("无法预览：文件不存在或格式不支持")
+        else:
+            preview.setPixmap(
+                pixmap.scaled(
+                    48,
+                    48,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        self.sticker_table.setCellWidget(row, 1, preview)
+        file_item = QTableWidgetItem(Path(path).name)
+        file_item.setToolTip(path)
+        file_item.setData(Qt.ItemDataRole.UserRole, path)
+        file_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        self.sticker_table.setItem(row, 2, file_item)
+        self.sticker_table.setItem(row, 3, QTableWidgetItem(note))
+
+    def _fill_stickers(self, items: list[dict[str, Any]] | None) -> None:
+        self.sticker_table.setRowCount(0)
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "").strip()
+            if not path:
+                continue
+            self._add_sticker_row(
+                path,
+                bool(item.get("enabled", True)),
+                str(item.get("note") or ""),
+            )
+        self._update_sticker_status()
+
+    def _add_stickers(self) -> None:
+        files, _selected = QFileDialog.getOpenFileNames(
+            self,
+            "添加表情包",
+            "",
+            "图片 (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;所有文件 (*.*)",
+        )
+        if not files:
+            return
+        existing = {
+            str(row["path"]).casefold() for row in self._sticker_rows() if row["path"]
+        }
+        added = 0
+        for file_path in files:
+            path = str(Path(file_path))
+            if path.casefold() in existing:
+                continue
+            existing.add(path.casefold())
+            self._add_sticker_row(path)
+            added += 1
+        self._update_sticker_status()
+        if added:
+            self._notify(f"已添加 {added} 张表情包，记得保存。", True)
+        else:
+            self._notify("这些图片已经在列表里了。", False)
+
+    def _selected_table_rows(self, table: QTableWidget) -> list[int]:
+        return sorted(
+            {index.row() for index in table.selectionModel().selectedRows()}
+        )
+
+    def _delete_selected_stickers(self) -> None:
+        rows = self._selected_table_rows(self.sticker_table)
+        if not rows:
+            self._notify("先在列表里选中要删除的行，Ctrl/Shift 可以多选。", False)
+            return
+        answer = QMessageBox.question(
+            self,
+            "删除表情包",
+            f"从列表移除选中的 {len(rows)} 张表情包？\n只影响插件使用，不会删除图片文件。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        for row in sorted(rows, reverse=True):
+            self.sticker_table.removeRow(row)
+        self._update_sticker_status()
+
+    def _clear_stickers(self) -> None:
+        total = self.sticker_table.rowCount()
+        if not total:
+            return
+        answer = QMessageBox.question(
+            self,
+            "一键删除全部",
+            f"从列表移除全部 {total} 张表情包？\n只影响插件使用，不会删除图片文件。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.sticker_table.setRowCount(0)
+        self._update_sticker_status()
+
+    def _check_all_stickers(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for row in range(self.sticker_table.rowCount()):
+            item = self.sticker_table.item(row, 0)
+            if item is not None:
+                item.setCheckState(state)
+        self._update_sticker_status()
+
+    def _preview_sticker_item(self, row: int, column: int) -> None:
+        if column != 1:
+            return
+        item = self.sticker_table.item(row, 2)
+        if item is None:
+            return
+        path = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        pixmap = QPixmap(path) if path else QPixmap()
+        _ImagePreviewDialog(Path(path).name if path else "表情包", pixmap, self).exec()
+
+    def _custom_face_rows(self) -> list[dict[str, str]]:
+        rows: list[dict[str, str]] = []
+        for row in range(self.custom_face_table.rowCount()):
+            id_item = self.custom_face_table.item(row, 3)
+            if id_item is None:
+                continue
+            check = self.custom_face_table.item(row, 0)
+            note_item = self.custom_face_table.item(row, 4)
+            rows.append(
+                {
+                    "emoji_id": id_item.text().strip(),
+                    "url": str(id_item.data(Qt.ItemDataRole.UserRole) or ""),
+                    "desc": (
+                        self.custom_face_table.item(row, 2).text()
+                        if self.custom_face_table.item(row, 2)
+                        else ""
+                    ),
+                    "checked": (
+                        "1"
+                        if check is not None
+                        and check.checkState() == Qt.CheckState.Checked
+                        else ""
+                    ),
+                    "note": note_item.text().strip() if note_item else "",
+                }
+            )
+        return rows
+
+    def _update_custom_face_status(self, prefix: str = "") -> None:
+        total = self.custom_face_table.rowCount()
+        enabled = sum(1 for row in self._custom_face_rows() if row["checked"])
+        if not total:
+            text = "还没有载入收藏表情，点「读取全部收藏表情」后勾选。"
+        else:
+            text = f"已载入 {total} 个收藏表情，{enabled} 个可用。"
+        if prefix:
+            text = f"{prefix} {text}"
+        self.custom_face_status.setText(text)
+
+    def _add_custom_face_row(
+        self,
+        emoji_id: str,
+        desc: str,
+        url: str,
+        checked: bool,
+        note: str,
     ) -> None:
+        row = self.custom_face_table.rowCount()
+        self.custom_face_table.insertRow(row)
+        self.custom_face_table.setRowHeight(row, 56)
+        check = QTableWidgetItem("")
+        check.setFlags(
+            Qt.ItemFlag.ItemIsEnabled
+            | Qt.ItemFlag.ItemIsSelectable
+            | Qt.ItemFlag.ItemIsUserCheckable
+        )
+        check.setCheckState(
+            Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        )
+        self.custom_face_table.setItem(row, 0, check)
+        preview = QLabel()
+        preview.setFixedSize(48, 48)
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setProperty("face_url", url)
+        if url and url in self._face_cache:
+            pixmap = QPixmap()
+            pixmap.loadFromData(self._face_cache[url])
+            if pixmap.isNull():
+                preview.setText("失效")
+            else:
+                preview.setPixmap(
+                    pixmap.scaled(
+                        48,
+                        48,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+        elif url:
+            preview.setText("…")
+            preview.setToolTip("正在读取预览")
+            self._ensure_face_bytes(url)
+        else:
+            preview.setText("无图")
+        self.custom_face_table.setCellWidget(row, 1, preview)
+        desc_item = QTableWidgetItem(desc)
+        desc_item.setToolTip("双击可以修改这张收藏表情的描述")
+        self.custom_face_table.setItem(row, 2, desc_item)
+        id_item = QTableWidgetItem(emoji_id)
+        id_item.setData(Qt.ItemDataRole.UserRole, url)
+        id_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        self.custom_face_table.setItem(row, 3, id_item)
+        self.custom_face_table.setItem(row, 4, QTableWidgetItem(note))
+
+    def _fill_custom_faces(
+        self,
+        ids: list[str],
+        faces: list[dict[str, str]] | None = None,
+        select_all: bool = False,
+        notes: dict[str, str] | None = None,
+        descs: dict[str, str] | None = None,
+    ) -> None:
+        current_notes = {
+            row["emoji_id"]: row["note"]
+            for row in self._custom_face_rows()
+            if row["emoji_id"] and row["note"]
+        }
+        merged_notes = dict(self.service.settings.get("custom_face_notes") or {})
+        merged_notes.update(current_notes)
+        merged_notes.update(notes or {})
+        merged_descs = dict(self.service.settings.get("custom_face_descs") or {})
+        merged_descs.update(descs or {})
         known = {
             str(item.get("emoji_id", "")): item
             for item in (faces or [])
             if item.get("emoji_id")
         }
-        ordered = list(known)
-        for emoji_id in ids:
-            if emoji_id and emoji_id not in known:
-                ordered.append(emoji_id)
-                known[emoji_id] = {"emoji_id": emoji_id, "desc": ""}
-        self.custom_face_list.clear()
+        # 只显示明确载入的 id；读取过但没勾选的不进列表。
+        ordered = [emoji_id for emoji_id in ids if emoji_id]
         for emoji_id in ordered:
-            desc = str(known.get(emoji_id, {}).get("desc", "")).strip()
-            item = QListWidgetItem(f"{desc}  ·  {emoji_id}" if desc else emoji_id)
-            item.setData(Qt.ItemDataRole.UserRole, emoji_id)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            checked = not ids or emoji_id in ids
-            item.setCheckState(
-                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            known.setdefault(emoji_id, {"emoji_id": emoji_id, "desc": "", "url": ""})
+        self.custom_face_table.setRowCount(0)
+        for emoji_id in ordered:
+            info = known.get(emoji_id, {})
+            desc = str(
+                merged_descs.get(emoji_id) or info.get("desc") or ""
+            ).strip()
+            self._add_custom_face_row(
+                emoji_id,
+                desc,
+                str(info.get("url", "")).strip(),
+                select_all or emoji_id in ids,
+                str(merged_notes.get(emoji_id, "")),
             )
-            self.custom_face_list.addItem(item)
+        self._update_custom_face_status()
+
+    def _ensure_face_bytes(self, url: str) -> None:
+        url = str(url or "").strip()
+        if not url or url in self._face_cache or url in self._face_loading:
+            return
+        self._face_loading.add(url)
+        self._face_queue.put(url)
+        self._start_face_workers()
+
+    def _start_face_workers(self) -> None:
+        with self._face_worker_lock:
+            if self._face_workers_started:
+                return
+            self._face_workers_started = True
+        for index in range(3):
+            threading.Thread(
+                target=self._face_worker,
+                name=f"qq-bridge-face-preview-{index}",
+                daemon=True,
+            ).start()
+
+    def _face_worker(self) -> None:
+        while True:
+            try:
+                url = self._face_queue.get(timeout=1.0)
+            except Empty:
+                continue
+            data = b""
+            try:
+                if url.lower().startswith(("http://", "https://")):
+                    request = urllib.request.Request(
+                        url, headers={"User-Agent": "Mozilla/5.0"}
+                    )
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        data = response.read(8 * 1024 * 1024 + 1)
+                else:
+                    path = Path(url[7:] if url.startswith("file://") else url)
+                    if path.is_file():
+                        data = path.read_bytes()
+                if len(data) > 8 * 1024 * 1024:
+                    data = b""
+            except Exception:
+                data = b""
+            self._face_bytes.emit(url, data)
+            self._face_queue.task_done()
+
+    def _on_face_bytes(self, url: str, data: bytes) -> None:
+        self._face_loading.discard(url)
+        if data:
+            self._face_cache[url] = data
+        pixmap = QPixmap()
+        if data:
+            pixmap.loadFromData(data)
+        for row in range(self.custom_face_table.rowCount()):
+            label = self.custom_face_table.cellWidget(row, 1)
+            if label is None or label.property("face_url") != url:
+                continue
+            if pixmap.isNull():
+                label.setText("失效")
+                label.setToolTip("图片下载失败或格式不支持")
+            else:
+                label.setText("")
+                label.setPixmap(
+                    pixmap.scaled(
+                        48,
+                        48,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+        title = self._pending_face_preview.pop(url, "")
+        if title:
+            if pixmap.isNull():
+                self._notify(f"预览失败：{title}", False)
+            else:
+                _ImagePreviewDialog(title, pixmap, self).exec()
+
+    def _preview_custom_face_item(self, row: int, column: int) -> None:
+        if column != 1:
+            return
+        item = self.custom_face_table.item(row, 3)
+        if item is None:
+            return
+        emoji_id = item.text().strip()
+        url = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not url:
+            self._notify("这个收藏表情没有预览地址。", False)
+            return
+        data = self._face_cache.get(url)
+        if data:
+            pixmap = QPixmap()
+            pixmap.loadFromData(data)
+            _ImagePreviewDialog(f"{emoji_id} · 收藏表情", pixmap, self).exec()
+            return
+        self._pending_face_preview[url] = f"{emoji_id} · 收藏表情"
+        self._ensure_face_bytes(url)
+        self._notify("正在读取预览，稍等…", True)
+
+    def _check_all_custom_faces(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for row in range(self.custom_face_table.rowCount()):
+            item = self.custom_face_table.item(row, 0)
+            if item is not None:
+                item.setCheckState(state)
+        self._update_custom_face_status()
+
+    def _delete_selected_custom_faces(self) -> None:
+        rows = self._selected_table_rows(self.custom_face_table)
+        if not rows:
+            self._notify("先在列表里选中要删除的行，Ctrl/Shift 可以多选。", False)
+            return
+        answer = QMessageBox.question(
+            self,
+            "删除收藏表情",
+            f"从插件里移除选中的 {len(rows)} 个收藏表情？\n"
+            "只影响插件是否使用，不会删除 QQ 里的收藏。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        for row in sorted(rows, reverse=True):
+            self.custom_face_table.removeRow(row)
+        if self.custom_face_table.rowCount() == 0:
+            self.custom_face_enabled.setChecked(False)
+            self._custom_faces_cleared = True
+        self._update_custom_face_status()
+
+    def _clear_custom_faces(self) -> None:
+        total = self.custom_face_table.rowCount()
+        if not total:
+            return
+        answer = QMessageBox.question(
+            self,
+            "一键删除全部",
+            f"从插件里移除全部 {total} 个收藏表情？\n"
+            "只影响插件是否使用，不会删除 QQ 里的收藏。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.custom_face_table.setRowCount(0)
+        self.custom_face_enabled.setChecked(False)
+        self._custom_faces_cleared = True
+        self._update_custom_face_status("已清空。")
 
     def _refresh_custom_faces(self) -> None:
         current = [
-            str(self.custom_face_list.item(index).data(Qt.ItemDataRole.UserRole))
-            for index in range(self.custom_face_list.count())
-            if self.custom_face_list.item(index) is not None
-            and self.custom_face_list.item(index).checkState()
-            == Qt.CheckState.Checked
+            row["emoji_id"]
+            for row in self._custom_face_rows()
+            if row["checked"] and row["emoji_id"]
         ]
         if not current:
             current = list(self.service.settings["custom_face_ids"])
-        self.custom_face_status.setText("正在读取…")
+        self.refresh_custom_faces_btn.setEnabled(False)
+        self.custom_face_status.setText("正在读取全部收藏表情…")
 
         def done(faces: list[dict[str, str]]) -> None:
-            self._fill_custom_faces(current, faces)
-            if faces:
-                self.custom_face_status.setText(f"共 {len(faces)} 个收藏表情。")
-            else:
+            self.refresh_custom_faces_btn.setEnabled(True)
+            if not faces:
                 self.custom_face_status.setText(
                     "没有读到收藏表情，确认 SnowLuma 已登录且版本支持该动作。"
                 )
+                self._notify("读取收藏表情失败，先检查 SnowLuma 连接。", False)
+                return
+            rows = self._custom_face_rows()
+            notes = {
+                row["emoji_id"]: row["note"]
+                for row in rows
+                if row["emoji_id"] and row["note"]
+            }
+            descs = {
+                row["emoji_id"]: row["desc"]
+                for row in rows
+                if row["emoji_id"] and row["desc"]
+            }
+            picker = _CustomFacePickerDialog(
+                self,
+                faces,
+                current,
+                notes,
+                descs,
+                self._ensure_face_bytes,
+            )
+            if picker.exec() != QDialog.DialogCode.Accepted:
+                self.custom_face_status.setText(
+                    f"已读取全部 {len(faces)} 个收藏表情，载入列表没有改动。"
+                )
+                return
+            selected = picker.selected_rows()
+            self._fill_custom_faces(
+                [row["emoji_id"] for row in selected],
+                selected,
+                notes={row["emoji_id"]: row["note"] for row in selected},
+                descs={row["emoji_id"]: row["desc"] for row in selected},
+            )
+            self._custom_faces_cleared = not selected
+            if not selected:
+                self.custom_face_enabled.setChecked(False)
+            self._update_custom_face_status(
+                f"已从 {len(faces)} 个收藏表情中载入 {len(selected)} 个。"
+            )
 
         self.service.refresh_custom_faces_async(done)
 
     def _load_settings(self) -> None:
         settings = self.service.settings
+        self._custom_faces_cleared = False
         self.http_edit.setText(settings["snowluma_http"])
         self.token_edit.setText(settings["access_token"])
         self.owner_edit.setText(settings["owner_qq"])
@@ -1349,6 +2210,8 @@ class QQBridgeDialog(QDialog):
         self.port_spin.setValue(int(settings["http_port"]))
         self.path_edit.setText(settings["event_path"])
         self.secret_edit.setText(settings["event_secret"])
+        self.auto_config_snowluma.setChecked(bool(settings["auto_config_snowluma"]))
+        self.account_label.setText(self._account_status_text())
         self.auto_start_snowluma.setChecked(bool(settings["auto_start_snowluma"]))
         self.snowluma_dir_edit.setText(settings["snowluma_dir"])
 
@@ -1363,13 +2226,16 @@ class QQBridgeDialog(QDialog):
         self.face_ids_edit.setText(",".join(settings["face_ids"]))
         self.face_chance.setValue(float(settings["face_probability"]))
         self.sticker_chance.setValue(float(settings["sticker_probability"]))
-        self.sticker_paths_edit.setPlainText("\n".join(settings["sticker_paths"]))
+        self._fill_stickers(settings.get("sticker_items") or [])
         self.custom_face_enabled.setChecked(bool(settings["custom_face_enabled"]))
         self.custom_face_probability.setValue(
             float(settings["custom_face_probability"])
         )
+        # 只显示已经勾选载入的收藏表情，读取过但没勾选的不自动放进来。
         self._fill_custom_faces(
-            list(settings["custom_face_ids"]), self.service.custom_face_items()
+            list(settings["custom_face_ids"]),
+            self.service.custom_face_items(),
+            select_all=False,
         )
         self.local_echo.setChecked(bool(settings["local_echo"]))
         self.announce.setChecked(bool(settings["announce"]))
@@ -1429,15 +2295,26 @@ class QQBridgeDialog(QDialog):
             "".join(ch for ch in part if ch.isdigit())
             for part in re.split(r"[,，\s]+", self.face_ids_edit.text())
         ]
+        custom_face_rows = self._custom_face_rows()
         custom_face_ids = [
-            str(self.custom_face_list.item(index).data(Qt.ItemDataRole.UserRole))
-            for index in range(self.custom_face_list.count())
-            if self.custom_face_list.item(index) is not None
-            and self.custom_face_list.item(index).checkState()
-            == Qt.CheckState.Checked
+            row["emoji_id"] for row in custom_face_rows if row["checked"]
         ]
-        if self.custom_face_list.count() == 0:
+        custom_face_notes = {
+            row["emoji_id"]: row["note"]
+            for row in custom_face_rows
+            if row["emoji_id"] and row["note"]
+        }
+        custom_face_descs = {
+            row["emoji_id"]: row["desc"]
+            for row in custom_face_rows
+            if row["emoji_id"] and row["desc"]
+        }
+        if not custom_face_rows and not self._custom_faces_cleared:
             custom_face_ids = list(self.service.settings["custom_face_ids"])
+            custom_face_descs = dict(
+                self.service.settings.get("custom_face_descs") or {}
+            )
+        sticker_rows = self._sticker_rows()
         return {
             "snowluma_http": self.http_edit.text().strip(),
             "access_token": self.token_edit.text().strip(),
@@ -1446,6 +2323,7 @@ class QQBridgeDialog(QDialog):
             "http_port": self.port_spin.value(),
             "event_path": self.path_edit.text().strip() or "/onebot",
             "event_secret": self.secret_edit.text().strip(),
+            "auto_config_snowluma": self.auto_config_snowluma.isChecked(),
             "auto_start_snowluma": self.auto_start_snowluma.isChecked(),
             "snowluma_dir": self.snowluma_dir_edit.text().strip(),
             "bot_name": self.bot_name_edit.text().strip() or "小猫",
@@ -1458,14 +2336,14 @@ class QQBridgeDialog(QDialog):
             "face_ids": [item for item in face_ids if item],
             "face_probability": self.face_chance.value(),
             "sticker_probability": self.sticker_chance.value(),
-            "sticker_paths": [
-                line.strip()
-                for line in self.sticker_paths_edit.toPlainText().splitlines()
-                if line.strip()
-            ],
+            "sticker_items": sticker_rows,
+            "sticker_paths": [row["path"] for row in sticker_rows if row["enabled"]],
             "custom_face_enabled": self.custom_face_enabled.isChecked(),
             "custom_face_probability": self.custom_face_probability.value(),
             "custom_face_ids": custom_face_ids,
+            "custom_face_notes": custom_face_notes,
+            "custom_face_descs": custom_face_descs,
+            "custom_face_use_all": False,
             "local_echo": self.local_echo.isChecked(),
             "announce": self.announce.isChecked(),
             "vision_enabled": self.vision_enabled.isChecked(),
@@ -1521,6 +2399,15 @@ class QQBridgeDialog(QDialog):
         self._refresh_voice_targets()
         self._refresh_diagnostics()
 
+    def _account_status_text(self, snapshot: dict[str, Any] | None = None) -> str:
+        snapshot = snapshot if snapshot is not None else self.service.snapshot()
+        text = str(snapshot.get("snowluma_account") or "").strip()
+        if not text:
+            return "还没有识别账号，点「识别并配置」或保存设置会自动检测。"
+        if snapshot.get("snowluma_restart_hint"):
+            return f"{text}（配置已更新，重启 SnowLuma 后事件上报生效）"
+        return text
+
     def _refresh_status(self) -> None:
         snapshot = self.service.snapshot()
         connection = snapshot["connection_ok"]
@@ -1543,6 +2430,8 @@ class QQBridgeDialog(QDialog):
             )
             self.state_label.setStyleSheet(f"color: {color};")
         self.event_url_label.setText(f"把 SnowLuma 的事件上报地址填成：{snapshot['event_url']}")
+        if hasattr(self, "account_label"):
+            self.account_label.setText(self._account_status_text(snapshot))
         managed = snapshot.get("snowluma_managed") or {}
         if managed.get("managed"):
             auto_text = f"插件已启动 SnowLuma（PID {managed.get('pid')}）。"
@@ -1712,6 +2601,9 @@ class QQBridgeDialog(QDialog):
         self._refresh_all()
         if not silent or not result.get("ok"):
             self._notify(str(result.get("message", "")), bool(result.get("ok")))
+        if result.get("ok") and not silent and self.auto_config_snowluma.isChecked():
+            # 保存时顺带对齐 SnowLuma 账号，避免用户还要再点一次按钮。
+            self._auto_configure_snowluma()
 
     def _probe(self) -> None:
         self.test_result.setText("正在检测…")
@@ -1765,6 +2657,34 @@ class QQBridgeDialog(QDialog):
             self._refresh_status()
 
         self.service.takeover_snowluma(done)
+
+    def _auto_configure_snowluma(self) -> None:
+        self._notify("正在识别 SnowLuma 账号并写入配置…")
+
+        def done(ok: bool, message: str, needs_restart: bool) -> None:
+            self._load_settings()
+            self._refresh_all()
+            self._notify(message, ok)
+            if not ok or not needs_restart:
+                return
+            answer = QMessageBox.question(
+                self,
+                "重启 SnowLuma",
+                "配置已经写入，但 SnowLuma 正在运行，需要重启后新的事件上报才会生效。\n"
+                "要现在接管并重启吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._notify("正在结束旧的 SnowLuma 并重新启动…")
+
+                def restarted(text: str) -> None:
+                    self._notify(text)
+                    self._refresh_status()
+
+                self.service.takeover_snowluma(restarted)
+
+        self.service.auto_configure_snowluma_async(done, self._collect_settings())
 
     def _allow_target_value(self, kind: str) -> str:
         widget = self.private_list if kind == "private" else self.group_list
