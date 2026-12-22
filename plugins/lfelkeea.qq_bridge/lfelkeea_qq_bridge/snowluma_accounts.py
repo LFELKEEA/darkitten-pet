@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .onebot import OneBotClient
 from .snowluma import port_open
@@ -26,6 +27,7 @@ SESSION_RE = re.compile(r"session started:\s*UIN=(\d+)")
 DEFAULT_CLIENT_NAME = "qq-bridge"
 DEFAULT_TCP_TIMEOUT = 0.3
 MAX_ERROR_CHARS = 180
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::", ""}
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -63,6 +65,43 @@ def _connect_host(host: str) -> str:
     if value in ("", "0.0.0.0", "::", "[::]"):
         return "127.0.0.1"
     return value
+
+
+def _server_endpoints(networks: dict[str, Any]) -> list[tuple[str, int]]:
+    """账号自己会监听的 HTTP 地址，用来识别指向 SnowLuma 自身的上报项。"""
+    items = networks.get("httpServers")
+    endpoints: list[tuple[str, int]] = []
+    if not isinstance(items, list):
+        return endpoints
+    for entry in items:
+        if not isinstance(entry, dict) or entry.get("enabled") is False:
+            continue
+        port = _as_int(entry.get("port"))
+        if not 0 < port < 65536:
+            continue
+        endpoints.append((_connect_host(entry.get("host")), port))
+    return endpoints
+
+
+def _matches_endpoint(url: str, endpoints: list[tuple[str, int]]) -> bool:
+    """上报地址是否落在 SnowLuma 自己的 HTTP 服务上（会形成回环）。"""
+    try:
+        parsed = urlsplit(str(url or "").strip())
+        port = parsed.port
+    except ValueError:
+        return False
+    if not port:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    for server_host, server_port in endpoints:
+        if server_port != port:
+            continue
+        target = server_host.lower()
+        if host == target:
+            return True
+        if host in LOOPBACK_HOSTS and target in LOOPBACK_HOSTS:
+            return True
+    return False
 
 
 def build_base_url(host: str, port: int, path: Any = "/") -> str:
@@ -141,6 +180,8 @@ class Account:
     server: HttpServer | None = None
     nickname: str = ""
     error: str = ""
+    # SnowLuma 自己会监听的端口（HTTP/WS），插件的事件服务必须避开。
+    reserved_ports: set[int] = field(default_factory=set)
 
     def describe(self) -> str:
         name = f"{self.nickname}（{self.uin}）" if self.nickname else self.uin
@@ -268,6 +309,17 @@ def read_accounts(folder: Path) -> list[Account]:
             if isinstance(raw_clients, list)
             else []
         )
+        reserved: set[int] = set()
+        for key in ("httpServers", "wsServers"):
+            entries = networks.get(key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                port = _as_int(entry.get("port"))
+                if 0 < port < 65536:
+                    reserved.add(port)
         accounts.append(
             Account(
                 uin=uin,
@@ -275,6 +327,7 @@ def read_accounts(folder: Path) -> list[Account]:
                 servers=servers,
                 http_clients=clients,
                 last_active=_last_active(folder, uin, path),
+                reserved_ports=reserved,
             )
         )
     accounts.sort(key=lambda account: account.last_active, reverse=True)
@@ -357,7 +410,9 @@ def _unique_name(networks: dict[str, Any], base: str) -> str:
 
 
 def merge_http_server(
-    config: dict[str, Any], preferred_port: int = 3000
+    config: dict[str, Any],
+    preferred_port: int = 3000,
+    avoid_ports: set[int] | None = None,
 ) -> tuple[HttpServer | None, list[dict[str, Any]], bool, bool]:
     """确保账号有一个可用的 HTTP 服务。
 
@@ -415,7 +470,7 @@ def merge_http_server(
                 False,
             )
 
-    port = pick_free_port(preferred_port)
+    port = pick_free_port(preferred_port, set(avoid_ports or ()))
     if not port:
         return None, servers, False, False
     import secrets
@@ -463,10 +518,29 @@ def merge_http_client(
         raw_clients = []
         networks["httpClients"] = raw_clients
     clients: list[dict[str, Any]] = raw_clients
-    before = json.dumps(clients, ensure_ascii=False, sort_keys=True)
-
+    servers = _server_endpoints(networks)
     target = _normalize_url(url)
     client_token = str(token or "").strip()
+    before = json.dumps(clients, ensure_ascii=False, sort_keys=True)
+
+    # 清掉两类无效上报项：指向 SnowLuma 自己 HTTP 服务的回环，
+    # 以及以前端口写错时留下的 qq-bridge* 旧条目。
+    pruned: list[dict[str, Any]] = []
+    for item in clients:
+        if not isinstance(item, dict):
+            continue
+        item_url = _normalize_url(item.get("url"))
+        name = str(item.get("name") or "").strip().casefold()
+        if item_url and _matches_endpoint(item_url, servers):
+            continue
+        if item_url != target and (
+            name == DEFAULT_CLIENT_NAME.casefold()
+            or name.startswith(DEFAULT_CLIENT_NAME.casefold() + "-")
+        ):
+            continue
+        pruned.append(item)
+    clients[:] = pruned
+
     existing: dict[str, Any] | None = None
     for item in clients:
         if not isinstance(item, dict):
@@ -527,15 +601,27 @@ def configure_account(
     url: str,
     token: str,
     preferred_port: int = 3000,
+    avoid_ports: set[int] | None = None,
 ) -> ConfigureResult:
     """写入账号的 httpServers/httpClients，并返回最终使用的服务。"""
     path = Path(account.config_path)
     config = _read_json(path)
     if not config:
         return ConfigureResult(None, False, False, "", message="读取 SnowLuma 账号配置失败。")
+    networks = config.get("networks")
+    if isinstance(networks, dict) and _matches_endpoint(
+        url, _server_endpoints(networks)
+    ):
+        return ConfigureResult(
+            None,
+            False,
+            False,
+            "",
+            message="事件上报地址不能指向 SnowLuma 自己的 HTTP 服务。",
+        )
 
     server, servers, server_changed, created = merge_http_server(
-        config, preferred_port
+        config, preferred_port, avoid_ports
     )
     if server is None:
         return ConfigureResult(

@@ -171,6 +171,34 @@ def process_image_name(pid: int) -> str:
     return str(rows[0][0]).strip()
 
 
+def process_parent_pid(pid: int) -> int:
+    """取父进程号；接管时用来找到最上层的 SnowLuma node 进程。"""
+    if not pid:
+        return 0
+    try:
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\").ParentProcessId",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="mbcs",
+            errors="replace",
+            timeout=8,
+            creationflags=_no_window(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    try:
+        return int((result.stdout or "").strip() or 0)
+    except ValueError:
+        return 0
+
+
 def terminate_process(pid: int) -> bool:
     if not pid:
         return False
@@ -602,19 +630,33 @@ class SnowLumaManager:
         folder = detect_snowluma_dir(folder_setting)
         webui_port = webui_endpoint(folder)[1] if folder else 5099
         host, port = url_endpoint(http or "http://127.0.0.1:3003")
-        killed: set[int] = set()
+        # SnowLuma 2.x 的主 node 进程可能再拉一个子 node 监听 WebUI/WS。
+        # 先沿父进程链找到最上层的 node，避免只结束子进程后被父进程重新拉起。
+        targets: set[int] = set()
         for candidate in {webui_port, port}:
             pid = pid_listening_on(candidate)
-            if not pid or pid in killed:
+            if not pid:
                 continue
+            root = pid
+            seen: set[int] = set()
+            while root not in seen:
+                seen.add(root)
+                parent = process_parent_pid(root)
+                if not parent or parent in seen:
+                    break
+                if process_image_name(parent).lower() != "node.exe":
+                    break
+                root = parent
+            targets.add(root)
+
+        killed: set[int] = set()
+        for pid in targets:
             name = process_image_name(pid)
             if name.lower() != "node.exe":
-                self._log(
-                    f"端口 {candidate} 被 {name or '未知进程'} 占用，已停止接管。"
-                )
+                self._log(f"端口被 {name or '未知进程'} 占用，已停止接管。")
                 with self._lock:
                     self._stopping = False
-                return f"端口 {candidate} 被 {name or '其他程序'} 占用，没有继续操作。"
+                return f"端口被 {name or '其他程序'} 占用，没有继续操作。"
             if not terminate_process(pid):
                 self._log(f"没能结束外部 SnowLuma 进程（PID {pid}）。")
                 with self._lock:

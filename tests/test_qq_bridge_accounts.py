@@ -90,6 +90,18 @@ class ReadAccountsTests(unittest.TestCase):
         self.assertEqual(found["10002"].servers[0].path, "/api")
         self.assertEqual(found["10002"].servers[0].token, "t")
 
+    def test_reserves_http_and_ws_ports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = write_account(folder, "10001", port=3000)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["networks"]["wsServers"] = [
+                {"name": "ws-default", "enabled": True, "host": "127.0.0.1", "port": 3001}
+            ]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            account = read_accounts(folder)[0]
+        self.assertEqual(account.reserved_ports, {3000, 3001})
+
     def test_ignores_other_files_and_bad_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -219,6 +231,47 @@ class MergeTests(unittest.TestCase):
         self.assertFalse(clients[1]["reportSelfMessage"])
         self.assertIn("timeoutMs", clients[1])
 
+    def test_merge_client_removes_self_loop_and_stale_bridge_entries(self) -> None:
+        config = {
+            "networks": {
+                "httpServers": [
+                    {"name": "http-default", "host": "127.0.0.1", "port": 3000}
+                ],
+                "httpClients": [
+                    {
+                        "name": "qq-bridge",
+                        "url": "http://127.0.0.1:8766/onebot",
+                        "accessToken": "old",
+                    },
+                    {
+                        "name": "qq-bridge-2",
+                        "url": "http://127.0.0.1:3000/onebot",
+                        "accessToken": "loop",
+                    },
+                    {"name": "keep", "url": "http://127.0.0.1:9000/x"},
+                ],
+            }
+        }
+        changed, token = merge_http_client(
+            config, "http://127.0.0.1:8766/onebot", "new"
+        )
+        clients = config["networks"]["httpClients"]
+        self.assertTrue(changed)
+        self.assertEqual(token, "new")
+        self.assertEqual([item["name"] for item in clients], ["qq-bridge", "keep"])
+        self.assertEqual(clients[0]["accessToken"], "new")
+
+    def test_configure_account_rejects_self_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_account(folder, "777", port=3000)
+            account = read_accounts(folder)[0]
+            result = configure_account(
+                account, "http://127.0.0.1:3000/onebot", "token"
+            )
+            self.assertIsNone(result.server)
+            self.assertIn("不能指向 SnowLuma 自己", result.message)
+
     def test_configure_account_writes_backup_and_reuses_server_token(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -313,6 +366,7 @@ def account_with_server(uin: str = "123456") -> Account:
         server=server,
         live=True,
         nickname="大肥鱼",
+        reserved_ports={3000},
     )
 
 
@@ -330,6 +384,18 @@ class ServicePlanTests(unittest.TestCase):
             self.assertEqual(service._choose_event_port(8766, "127.0.0.1", 0), 8767)
         with mock.patch.object(service_module, "port_is_free", return_value=False):
             self.assertEqual(service._choose_event_port(8766, "127.0.0.1", 0), 0)
+
+    def test_choose_event_port_avoids_snowluma_ports(self) -> None:
+        service, _, _ = make_service()
+        avoid = {3000, 3001, 5099}
+        with mock.patch.object(service_module, "port_is_free", return_value=True):
+            # 3000 是 SnowLuma 自己的 HTTP 端口，即使空闲也不能用。
+            self.assertEqual(
+                service._choose_event_port(3000, "127.0.0.1", 0, avoid), 8766
+            )
+            self.assertEqual(
+                service._choose_event_port(8766, "127.0.0.1", 3000, avoid), 8766
+            )
 
     def test_plan_writes_account_settings(self) -> None:
         service, _, _ = make_service()
@@ -350,6 +416,12 @@ class ServicePlanTests(unittest.TestCase):
             ),
         ), mock.patch.object(
             service_module, "port_is_free", return_value=True
+        ), mock.patch.object(
+            service_module, "port_open", return_value=False
+        ), mock.patch.object(
+            service_module,
+            "webui_endpoint",
+            return_value=("127.0.0.1", 5099),
         ), mock.patch.object(
             service_module, "configure_account", return_value=configured
         ) as writer:
@@ -383,12 +455,86 @@ class ServicePlanTests(unittest.TestCase):
         ), mock.patch.object(
             service_module, "port_open", return_value=True
         ), mock.patch.object(
+            service_module,
+            "webui_endpoint",
+            return_value=("127.0.0.1", 5099),
+        ), mock.patch.object(
             service_module, "configure_account", return_value=configured
         ):
             plan = service._plan_snowluma_config(base, probe=False)
         self.assertTrue(plan["ok"])
         self.assertTrue(plan["live"])
         self.assertIn("重启 SnowLuma", plan["message"])
+
+    def test_plan_moves_port_off_snowluma_server_port(self) -> None:
+        service, _, _ = make_service()
+        account = account_with_server()
+        base = normalize_settings({"http_port": 3000, "snowluma_dir": "D:/SnowLuma"})
+        configured = ConfigureResult(
+            account.server, False, False, "client-token", None
+        )
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            service_module, "detect_snowluma_dir", return_value=Path(tmp)
+        ), mock.patch.object(
+            service_module,
+            "detect_account",
+            return_value=Detection(Path(tmp), account, [account], True, "ok"),
+        ), mock.patch.object(
+            service_module, "port_is_free", return_value=True
+        ), mock.patch.object(
+            service_module, "port_open", return_value=False
+        ), mock.patch.object(
+            service_module,
+            "webui_endpoint",
+            return_value=("127.0.0.1", 5099),
+        ), mock.patch.object(
+            service_module, "configure_account", return_value=configured
+        ) as writer:
+            plan = service._plan_snowluma_config(base, probe=True)
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["updates"]["http_port"], 8766)
+        self.assertIn("SnowLuma 自己使用的端口", plan["message"])
+        self.assertEqual(
+            writer.call_args.args[1], "http://127.0.0.1:8766/onebot"
+        )
+        self.assertIn(3000, writer.call_args.kwargs["avoid_ports"])
+        self.assertIn(5099, writer.call_args.kwargs["avoid_ports"])
+        self.assertIn(8766, writer.call_args.kwargs["avoid_ports"])
+
+    def test_plan_reports_http_down_and_needs_restart(self) -> None:
+        service, _, _ = make_service()
+        account = account_with_server()
+        account.live = False
+        base = normalize_settings({"http_port": 8766, "snowluma_dir": "D:/SnowLuma"})
+        configured = ConfigureResult(
+            account.server, False, False, "client-token", None
+        )
+
+        def fake_port_open(host: str, port: int, timeout: float = 0.4) -> bool:
+            return int(port) == 5099
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            service_module, "detect_snowluma_dir", return_value=Path(tmp)
+        ), mock.patch.object(
+            service_module,
+            "detect_account",
+            return_value=Detection(Path(tmp), account, [account], False, "offline"),
+        ), mock.patch.object(
+            service_module, "port_is_free", return_value=True
+        ), mock.patch.object(
+            service_module, "port_open", side_effect=fake_port_open
+        ), mock.patch.object(
+            service_module,
+            "webui_endpoint",
+            return_value=("127.0.0.1", 5099),
+        ), mock.patch.object(
+            service_module, "configure_account", return_value=configured
+        ):
+            plan = service._plan_snowluma_config(base, probe=True)
+        self.assertTrue(plan["ok"])
+        self.assertTrue(plan["needs_restart"])
+        self.assertFalse(plan["live"])
+        self.assertIn("接管并重启", plan["message"])
 
     def test_plan_without_snowluma(self) -> None:
         service, _, _ = make_service()
@@ -432,6 +578,32 @@ class ServicePlanTests(unittest.TestCase):
         service._finish_auto_config(plan, lambda *args: calls.append(args))
         self.assertEqual(manager.restarts, 0)
         self.assertEqual(calls, [(True, "done", True)])
+
+    def test_finish_restarts_when_http_is_blocked(self) -> None:
+        service, manager, _ = make_service()
+        manager.managed = False
+        service.apply_settings = mock.Mock(return_value={"ok": True, "message": ""})
+        plan = {
+            "ok": True,
+            "message": "http down",
+            "updates": {},
+            "account": account_with_server(),
+            "live": False,
+            "changed": False,
+            "needs_restart": True,
+        }
+        calls: list[tuple] = []
+        service._finish_auto_config(plan, lambda *args: calls.append(args))
+        self.assertEqual(manager.restarts, 0)
+        self.assertEqual(calls, [(True, "http down", True)])
+        self.assertTrue(service._snowluma_http_blocked)
+
+        manager.managed = True
+        calls.clear()
+        service._finish_auto_config(plan, lambda *args: calls.append(args))
+        self.assertEqual(manager.restarts, 1)
+        self.assertEqual(calls, [(True, "http down 已自动重启由插件启动的 SnowLuma。", False)])
+        self.assertFalse(service._snowluma_http_blocked)
 
     def test_start_keeps_local_backup(self) -> None:
         api = FakeAPI()

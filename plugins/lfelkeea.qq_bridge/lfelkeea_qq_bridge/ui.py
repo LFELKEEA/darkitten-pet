@@ -2404,6 +2404,8 @@ class QQBridgeDialog(QDialog):
         text = str(snapshot.get("snowluma_account") or "").strip()
         if not text:
             return "还没有识别账号，点「识别并配置」或保存设置会自动检测。"
+        if snapshot.get("snowluma_http_blocked"):
+            return f"{text}（OneBot HTTP 没有监听，点「接管并重启」恢复连接）"
         if snapshot.get("snowluma_restart_hint"):
             return f"{text}（配置已更新，重启 SnowLuma 后事件上报生效）"
         return text
@@ -2667,11 +2669,16 @@ class QQBridgeDialog(QDialog):
             self._notify(message, ok)
             if not ok or not needs_restart:
                 return
+            blocked = bool(self.service.snapshot().get("snowluma_http_blocked"))
+            reason = (
+                "SnowLuma 正在运行，但 OneBot HTTP 没有监听，需要重启才能恢复连接。\n"
+                if blocked
+                else "配置已经写入，但 SnowLuma 正在运行，需要重启后新的事件上报才会生效。\n"
+            )
             answer = QMessageBox.question(
                 self,
                 "重启 SnowLuma",
-                "配置已经写入，但 SnowLuma 正在运行，需要重启后新的事件上报才会生效。\n"
-                "要现在接管并重启吗？",
+                reason + "要现在接管并重启吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )

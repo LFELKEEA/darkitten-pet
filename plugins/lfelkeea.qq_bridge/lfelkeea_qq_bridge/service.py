@@ -18,7 +18,12 @@ from . import analysis, tts as tts_engine, vision
 from .alive import AliveLink
 from .commands import Command, help_text, parse_command
 from .onebot import EventServer, OneBotClient, OneBotError, split_conversation
-from .snowluma import SnowLumaManager, detect_snowluma_dir, port_open
+from .snowluma import (
+    SnowLumaManager,
+    detect_snowluma_dir,
+    port_open,
+    webui_endpoint,
+)
 from .snowluma_accounts import (
     configure_account,
     detect_account,
@@ -333,6 +338,7 @@ class QQBridgeService(QObject):
         self._qzone_left = 0
         self._last_account_info = ""
         self._snowluma_restart_hint = False
+        self._snowluma_http_blocked = False
 
         self.event_received.connect(self._on_event_main)
         self.local_say.connect(self._say_main)
@@ -417,7 +423,9 @@ class QQBridgeService(QObject):
             port = self.server.start()
             self._log(f"事件接收已启动：http://{self.settings['http_host']}:{port}{self.settings['event_path']}")
             started_text = f"QQ 桥接已启动，监听端口 {port}。在插件管理里点“设置”填写 SnowLuma 和白名单。"
-            if self._snowluma_restart_hint:
+            if self._snowluma_http_blocked:
+                started_text += " SnowLuma 在运行但 OneBot HTTP 没有监听，请到连接页点「接管并重启」。"
+            elif self._snowluma_restart_hint:
                 started_text += " SnowLuma 的配置有更新，重启它之后事件上报才会生效。"
             self.api.say(started_text, 5000)
         except Exception as exc:
@@ -505,6 +513,7 @@ class QQBridgeService(QObject):
             def finish() -> None:
                 if "重新启动" in message and "没有继续操作" not in message:
                     self._snowluma_restart_hint = False
+                    self._snowluma_http_blocked = False
                 callback(message)
 
             self._dispatch.emit(finish)
@@ -513,16 +522,29 @@ class QQBridgeService(QObject):
 
     # ---------- SnowLuma 账号自动识别 ----------
 
-    def _choose_event_port(self, preferred: int, host: str, current: int = 0) -> int:
+    def _choose_event_port(
+        self,
+        preferred: int,
+        host: str,
+        current: int = 0,
+        avoid: set[int] | None = None,
+    ) -> int:
         """选一个本插件能监听的事件端口，避免和 SnowLuma 自己的服务撞车。"""
+        blocked = {int(port) for port in (avoid or set()) if int(port or 0) > 0}
         preferred = max(0, min(65535, int(preferred or 0)))
         current = max(0, min(65535, int(current or 0)))
-        if preferred and (preferred == current or port_is_free(host, preferred)):
+        if (
+            preferred
+            and preferred not in blocked
+            and (preferred == current or port_is_free(host, preferred))
+        ):
             return preferred
-        if current:
+        if current and current not in blocked:
             # 当前实例已经监听的端口优先保留，避免每次保存都换端口。
             return current
         for port in (*range(8766, 8800), *range(18000, 18021)):
+            if port in blocked:
+                continue
             if port_is_free(host, port):
                 return port
         return 0
@@ -553,16 +575,27 @@ class QQBridgeService(QObject):
                 ),
                 "updates": {},
             }
+        current_port = self.server.bound_port if self.server is not None else 0
         live = detection.live
-        if not probe and not live and detection.account.server is not None:
+        if (
+            not probe
+            and not live
+            and detection.account.server is not None
+            and detection.account.server.port != current_port
+        ):
             # 启动时不做认证探测，只用一个短连接判断实例是否已经在跑。
             server = detection.account.server
             live = port_open(server.connect_host, server.port, 0.3)
 
-        current_port = self.server.bound_port if self.server is not None else 0
-        port = self._choose_event_port(
-            int(base.get("http_port") or 0), str(base.get("http_host") or "127.0.0.1"), current_port
-        )
+        # SnowLuma 自己会监听 HTTP/WS/WebUI 端口，事件服务绝不能和它们重合。
+        avoid = set(detection.account.reserved_ports or set())
+        webui_host, webui_port = webui_endpoint(folder)
+        if webui_port:
+            avoid.add(int(webui_port))
+        webui_open = bool(webui_port) and port_open(webui_host, int(webui_port), 0.3)
+        host = str(base.get("http_host") or "127.0.0.1")
+        old_port = int(base.get("http_port") or 0)
+        port = self._choose_event_port(old_port, host, current_port, avoid)
         if not port:
             return {
                 "ok": False,
@@ -571,12 +604,14 @@ class QQBridgeService(QObject):
             }
 
         url = snowluma_event_url(
-            str(base.get("http_host") or "127.0.0.1"),
+            host,
             port,
             str(base.get("event_path") or "/onebot"),
         )
         token = str(base.get("event_secret") or "").strip()
-        result = configure_account(detection.account, url, token)
+        result = configure_account(
+            detection.account, url, token, avoid_ports=avoid | {port}
+        )
         if result.server is None:
             return {
                 "ok": False,
@@ -584,6 +619,7 @@ class QQBridgeService(QObject):
                 "updates": {},
             }
 
+        needs_restart = bool(not live and webui_open)
         updates = {
             "snowluma_dir": str(folder),
             "snowluma_http": result.server.base_url,
@@ -600,11 +636,20 @@ class QQBridgeService(QObject):
                 parts.append("需要重启 SnowLuma 才能让新的事件上报生效")
         else:
             parts.append(f"事件上报地址已配置：{url}")
-        if port != int(base.get("http_port") or 0):
+        if port != old_port:
+            if old_port in avoid:
+                reason = "该端口是 SnowLuma 自己使用的端口"
+            elif old_port:
+                reason = "原端口被占用"
+            else:
+                reason = "自动选择"
+            parts.append(f"事件接收端口{'由 %s 改为 ' % old_port if old_port else '设为 '}{port}（{reason}）")
+        if needs_restart:
             parts.append(
-                f"事件接收端口由 {base.get('http_port')} 改为 {port}（原端口被占用）"
+                f"SnowLuma 正在运行但 OneBot HTTP（{result.server.port}）没有监听，"
+                "需要在连接页点「接管并重启」才能恢复"
             )
-        if not live:
+        elif not live:
             parts.append("SnowLuma 当前没有运行，配置会在它启动后生效")
         return {
             "ok": True,
@@ -617,6 +662,7 @@ class QQBridgeService(QObject):
             "changed": result.changed,
             "created_server": result.created_server,
             "live": live,
+            "needs_restart": needs_restart,
             "backup": str(result.backup or ""),
         }
 
@@ -629,9 +675,16 @@ class QQBridgeService(QObject):
         account = plan.get("account")
         if account is not None:
             self._last_account_info = account.describe()
-        self._snowluma_restart_hint = bool(plan.get("live") and plan.get("changed"))
+        self._snowluma_http_blocked = bool(plan.get("needs_restart"))
+        self._snowluma_restart_hint = bool(
+            self._snowluma_http_blocked or (plan.get("live") and plan.get("changed"))
+        )
         updates = plan.get("updates") or {}
-        suffix = "；需要重启 SnowLuma 才能让事件上报生效" if self._snowluma_restart_hint else ""
+        suffix = (
+            "；需要重启 SnowLuma 才能让事件上报生效"
+            if self._snowluma_restart_hint
+            else ""
+        )
         if not any(self.settings.get(key) != value for key, value in updates.items()):
             self._log(f"SnowLuma 自动配置：{plan.get('message')}{suffix}")
             return
@@ -679,11 +732,16 @@ class QQBridgeService(QObject):
         if not result.get("ok"):
             callback(False, str(result.get("message") or message), False)
             return
-        restart = bool(plan.get("live") and plan.get("changed"))
+        self._snowluma_http_blocked = bool(plan.get("needs_restart"))
+        restart = bool(
+            self._snowluma_http_blocked
+            or (plan.get("live") and plan.get("changed"))
+        )
         if restart and self.snowluma.status().get("managed"):
             if self.snowluma.restart_owned():
                 message += " 已自动重启由插件启动的 SnowLuma。"
                 restart = False
+                self._snowluma_http_blocked = False
         self._snowluma_restart_hint = restart
         self._log(message)
         callback(True, message, restart)
@@ -915,6 +973,7 @@ class QQBridgeService(QObject):
             "snowluma_dir": self.settings["snowluma_dir"],
             "snowluma_account": self._last_account_info,
             "snowluma_restart_hint": self._snowluma_restart_hint,
+            "snowluma_http_blocked": self._snowluma_http_blocked,
             "vision_enabled": bool(self.settings["vision_enabled"]),
             "tts_engine": self.settings["tts_engine"],
             "tts_configured": self._tts_ready(),
@@ -2510,7 +2569,12 @@ class QQBridgeService(QObject):
         ]
         if self._last_account_info:
             lines.insert(1, f"自动识别账号：{self._last_account_info}")
-        if self._snowluma_restart_hint:
+        if self._snowluma_http_blocked:
+            lines.insert(
+                2,
+                "SnowLuma 在运行但 OneBot HTTP 没有监听，到连接页点「接管并重启」即可恢复",
+            )
+        elif self._snowluma_restart_hint:
             lines.insert(2, "SnowLuma 配置已更新，重启后事件上报才会生效")
         lines.extend(
             [

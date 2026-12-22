@@ -174,6 +174,8 @@ class SnowLumaManagerTests(unittest.TestCase):
         ), mock.patch.object(
             snowluma, "terminate_process", return_value=True
         ) as killer, mock.patch.object(
+            snowluma, "process_parent_pid", return_value=0
+        ), mock.patch.object(
             snowluma, "port_open", return_value=False
         ), mock.patch.object(
             snowluma, "webui_endpoint", return_value=("127.0.0.1", 5099)
@@ -193,6 +195,8 @@ class SnowLumaManagerTests(unittest.TestCase):
         ), mock.patch.object(
             snowluma, "terminate_process"
         ) as killer, mock.patch.object(
+            snowluma, "process_parent_pid", return_value=0
+        ), mock.patch.object(
             snowluma, "webui_endpoint", return_value=("127.0.0.1", 5099)
         ):
             message = self.manager.takeover()
